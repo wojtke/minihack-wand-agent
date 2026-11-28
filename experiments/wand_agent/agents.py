@@ -84,9 +84,17 @@ class PPOAgent:
 
 
 def load_agent(spec, seed=0, sample=False):
-    """'random' or a checkpoint path. Checkpoints without a 'kind' entry are DQN."""
+    """'random', 'oracle[:key=value,...]' or a checkpoint path. Checkpoints without a
+    'kind' entry are DQN.
+
+    The oracle (solvability.Oracle) reads the true level state, so it is for analysis
+    and replays only, e.g. 'oracle:risky=1,jitter=0.15,detours=1,seed=381'.
+    """
     if spec == 'random':
         return RandomAgent(seed)
+    if spec == 'oracle' or spec.startswith('oracle:'):
+        from .solvability import Oracle
+        return Oracle(**parse_oracle(spec))
     path = Path(spec)
     with np.load(path, allow_pickle=False) as data:
         kind = str(data['kind']) if 'kind' in data.files else 'dqn'
@@ -96,3 +104,18 @@ def load_agent(spec, seed=0, sample=False):
         from .ppo import load_model
         return PPOAgent(load_model(path), sample=sample, seed=seed)
     raise ValueError(f'Unknown checkpoint kind {kind!r} in {path}')
+
+
+def parse_oracle(spec):
+    """Oracle settings from 'oracle:risky=1,jitter=0.15,detours=1,seed=381'."""
+    _, _, rest = spec.partition(':')
+    types = dict(risky=lambda v: bool(int(v)), jitter=float, detours=int, lure=lambda v: bool(int(v)),
+                 lure_pick=int, margin=int, seed=int,
+                 spot=lambda v: [int(c) for c in v.split('/')])
+    settings = {}
+    for item in filter(None, rest.split(',')):
+        key, _, value = item.partition('=')
+        if key not in types:
+            raise ValueError(f'Unknown oracle setting {key!r}; use {", ".join(types)}')
+        settings[key] = types[key](value)
+    return settings

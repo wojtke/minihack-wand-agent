@@ -10,6 +10,19 @@ does, so a greedy recording is the same game evaluate.py plays for that seed.
 
 on_item: checkpoints trained with one extra input (1 when an object lies under the
 player, DIM + 1 inputs) are detected from the checkpoint and get that input too.
+
+truth (analysis only, never given to the policy): the full map with the true wand and
+minotaur positions, read from NetHack's memory (truth.py), stored like the map as
+first full map plus per-frame changes; frames[t] then also has true_wand and
+true_minotaur ([x, y] or None) and minotaur_via: the squares the minotaur passed
+through since the previous frame (it can make 2 moves in one turn, and a zap takes
+several inputs), from its own track. If memory cannot be read, truth is None.
+
+When the game ends in death, NLE clears the screen and NetHack frees the monsters, so
+the last frame repeats the previous one; it then also has death_at (the player's
+square when it died, from NetHack's `u`), killer_from (the minotaur's last known
+square) and killer_adjacent (whether that square touches death_at: if not, the
+minotaur also moved in the killing turn and its last steps are unknown).
 """
 import inspect
 
@@ -20,6 +33,7 @@ from .agents import PPOAgent, QAgent
 from .env import MACRO_NAMES, AgentEnv, has_wand
 from .features import DIM, MONSTER, OBJECT
 from .native import HORIZONS, KEYS, text
+from .truth import CMAP_ASCII, player_position, read_level
 
 WAND, MINOTAUR = ord('/'), ord('H')
 
@@ -53,6 +67,8 @@ def decide(agent, obs):
         q = agent.network(torch.as_tensor(obs, dtype=torch.float32))
         return int(q.argmax().item()), dict(q=q.tolist(), values=[float(q.max())])
     action = agent.act(obs)
+    if hasattr(agent, 'bind'):   # scripted oracle: the chosen input has probability 1
+        return action, dict(probs=[float(a == action) for a in range(len(KEYS))], values=[])
     return action, dict(probs=[1.0/len(KEYS)]*len(KEYS), values=[])
 
 
@@ -136,6 +152,81 @@ class _Screen:
                     legend={str(g): v for g, v in self.legend.items()})
 
 
+class _Truth:
+    """Full-map glyphs per frame (first map plus changes) and true wand/minotaur positions."""
+
+    def __init__(self):
+        self.appearance = {}
+        self.minotaur = None
+        self.glyphs = None
+        self.first, self.diffs = None, []
+
+    def read(self, env):
+        """Glyphs and marks of the current state, or None if memory cannot be read."""
+        try:
+            level = read_level(env.native)
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            return None
+        player = tuple(int(v) for v in env.raw['blstats'][:2])
+        glyphs = level.glyphs(env.raw['glyphs'], player, self.appearance)
+        wands, minotaur = level.wands(), level.monster('minotaur')
+        via = []
+        if minotaur and self.minotaur and max(abs(minotaur[0] - self.minotaur[0]),
+                                              abs(minotaur[1] - self.minotaur[1])) > 1:
+            # Track entries newer than the previous frame's square, oldest first.
+            track = level.track('minotaur')
+            if tuple(self.minotaur) in track:
+                via = [list(p) for p in reversed(track[:track.index(tuple(self.minotaur))])]
+        self.minotaur = minotaur
+        return glyphs, dict(true_wand=list(wands[0]) if wands else None,
+                            true_minotaur=list(minotaur) if minotaur else None, minotaur_via=via)
+
+    def add(self, glyphs):
+        if self.glyphs is None:
+            self.first = [int(g) for g in glyphs.reshape(-1)]
+        else:
+            changed = np.flatnonzero(glyphs != self.glyphs)
+            flat = glyphs.reshape(-1)
+            self.diffs.append([v for i in changed for v in (int(i), int(flat[i]))])
+        self.glyphs = glyphs.copy()
+
+    def to_dict(self, legend):
+        """The stream, and ASCII legend entries for glyphs the screen never showed."""
+        seen = set(self.first)
+        for diff in self.diffs:
+            seen.update(diff[1::2])
+        extra = {}
+        for glyph in seen:
+            if str(glyph) not in legend and glyph not in legend:
+                extra[str(glyph)] = _ascii(glyph)
+        return dict(glyphs=self.first, diffs=self.diffs), extra
+
+
+def _death(env, before):
+    """Where the player died and from where the minotaur attacked (see the module doc)."""
+    try:
+        x, y = player_position(env.native)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out = dict(death_at=[int(x), int(y)], minotaur_via=[])
+    killer = before.get('true_minotaur')
+    if killer:
+        out['killer_from'] = killer
+        out['killer_adjacent'] = max(abs(killer[0] - x), abs(killer[1] - y)) <= 1
+    return out
+
+
+def _ascii(glyph):
+    from nle import nethack
+    if nethack.glyph_is_cmap(glyph):
+        return list(CMAP_ASCII.get(glyph - nethack.GLYPH_CMAP_OFF, (ord('?'), 7)))
+    if nethack.glyph_is_object(glyph):
+        return [ord('/'), 7]   # the only object on these levels: the wand
+    if nethack.glyph_is_monster(glyph):
+        return [ord('H'), 3]   # the only monster on these levels: a brown minotaur
+    return [ord('?'), 7]
+
+
 def _blank(raw):
     chars = raw['chars']
     return not np.any((chars != 0) & (chars != 32))
@@ -170,8 +261,17 @@ def record_game(agent, level, seed, label='', on_item=False):
     try:
         agent.reset()
         obs = observe(env.reset(seed))
+        if hasattr(agent, 'bind'):
+            agent.bind(env)   # an oracle plays from the true state (solvability.Oracle)
         screen = _Screen(env.raw)
         frames, steps = [_frame(env, obs, on_item)], []
+        truth = _Truth()
+        state = truth.read(env)
+        if state:
+            truth.add(state[0])
+            frames[0].update(state[1])
+        else:
+            truth = None
         done = False
         while not done:
             before, total = env.elapsed, env.total
@@ -187,16 +287,32 @@ def record_game(agent, level, seed, label='', on_item=False):
                 # NLE clears the screen when the task is won: keep the last screen and position.
                 screen.diffs.append([])
                 frames.append(dict(frames[-1], t=env.elapsed, msg='', **{'end': True}))
+                if truth:
+                    truth.diffs.append([])
+                if metrics['end_status'] == 'DEATH':
+                    frames[-1].update(_death(env, frames[-2]))
             else:
                 screen.add(env.raw)
                 frames.append(_frame(env, obs, on_item))
+                if truth:
+                    state = truth.read(env)
+                    if state:
+                        truth.add(state[0])
+                        frames[-1].update(state[1])
+                    else:
+                        truth.diffs.append([])
     finally:
         env.close()
     value_heads = len(steps[0]['values']) if steps else 0
+    board = screen.to_dict()
+    full = None
+    if truth:
+        full, extra = truth.to_dict(board['legend'])
+        board['legend'].update(extra)
     return dict(label=label, level=level, seed=int(seed), horizon=HORIZONS[level],
                 policy='sample' if getattr(agent, 'sample', False) else 'greedy', on_item=on_item,
                 actions=names, value_heads=value_heads, result=metrics,
-                map=screen.to_dict(), frames=frames, steps=steps, summary=summarize(frames, steps, names, metrics))
+                map=board, truth=full, frames=frames, steps=steps, summary=summarize(frames, steps, names, metrics))
 
 
 def summarize(frames, steps, names, result):

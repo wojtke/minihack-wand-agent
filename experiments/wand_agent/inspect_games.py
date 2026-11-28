@@ -72,6 +72,12 @@ def pick_examples(games, count):
     chosen = []
     losses = count - (1 if wins and count > 1 else 0)
     queues = [groups[s, end] for s in STAGES for end in ('DEATH', 'ABORTED') if groups.get((s, end))]
+    # First one game per funnel stage (latest stages first, so no stage is crowded out),
+    # then the rest in turn over (stage, ending).
+    for s in reversed(STAGES):
+        queue = next((q for q in queues if q and stage(q[0]['summary']) == s), None)
+        if queue and len(chosen) < losses:
+            chosen.append(queue.pop(0))
     while len(chosen) < losses and any(queues):
         for queue in queues:
             if queue and len(chosen) < losses:
@@ -130,6 +136,12 @@ const tiles = document.getElementById('tiles');
 for (const [status, label] of [['TASK_SUCCESSFUL', 'wygrane'], ['DEATH', 'śmierć'], ['ABORTED', 'limit akcji']]) {
   const t = el('div', { class: 'tile' }, tiles), n = count(s => s.end_status === status);
   el('div', { class: 'n' }, t, `${n}`); const l = el('div', { class: 'l' }, t); l.innerHTML = endBadge(status) + ` ${Math.round(100 * n / N)}% gier`;
+}
+if (DATA.winnable !== null) {
+  const W = S.filter(s => s.winnable).length, won = S.filter(s => s.winnable && s.success).length;
+  const t3 = el('div', { class: 'tile', title: 'Wygrywalne wg analizy solvability.py (dowód: wygrana wyroczni lub agenta)' }, tiles);
+  el('div', { class: 'n' }, t3, `${won} / ${W}`);
+  el('div', { class: 'l' }, t3, `wygrane wśród wygrywalnych (${Math.round(100 * won / Math.max(1, W))}%)`);
 }
 const t2 = el('div', { class: 'tile' }, tiles);
 el('div', { class: 'n' }, t2, (S.reduce((a, s) => a + s.visited, 0) / N).toFixed(0));
@@ -195,11 +207,13 @@ const filter = document.getElementById('filter');
 for (const st of DATA.stages) if (S.some(s => s.stage === st)) el('option', { value: st }, filter, st);
 function renderTable() {
   const table = document.getElementById('games');
-  table.innerHTML = '<tr><th class="num">seed</th><th>wynik</th><th>etap</th><th class="num">akcje</th><th class="num">zwrot</th><th class="num">odwiedzone pola</th><th>podgląd</th></tr>';
+  table.innerHTML = '<tr><th class="num">seed</th><th>wynik</th><th>etap</th>' + (DATA.winnable !== null ? '<th>wygrywalna?</th>' : '') +
+    '<th class="num">akcje</th><th class="num">zwrot</th><th class="num">odwiedzone pola</th><th>podgląd</th></tr>';
   for (const s of S) {
     if (filter.value && s.stage !== filter.value) continue;
     const tr = el('tr', {}, table);
-    tr.innerHTML = `<td class="num">${s.seed}</td><td>${endBadge(s.end_status)}</td><td>${s.stage}</td><td class="num">${s.steps}</td>
+    const win = DATA.winnable === null ? '' : `<td>${s.winnable === undefined ? '–' : s.winnable ? 'tak' : '<b>nie</b>: ' + s.why}</td>`;
+    tr.innerHTML = `<td class="num">${s.seed}</td><td>${endBadge(s.end_status)}</td><td>${s.stage}</td>${win}<td class="num">${s.steps}</td>
       <td class="num">${s.native_return.toFixed(2)}</td><td class="num">${s.visited}</td>`;
     const td = el('td', {}, tr);
     if (exampleIndex.has(s.seed)) {
@@ -229,7 +243,10 @@ def main():
     p.add_argument('--on-item', action='store_true',
                    help='Give the policy the extra "object under the player" input (found from the checkpoint by default)')
     p.add_argument('--out', type=Path, required=True, help='HTML report to write')
+    p.add_argument('--lang', choices=('pl', 'en'), default='pl', help='Language of the HTML page')
     p.add_argument('--json', type=Path, help='Also write per-game summaries as JSON')
+    p.add_argument('--solvability', type=Path,
+                   help='JSON from solvability.py: mark seeds that cannot be won and count wins among winnable ones')
     a = p.parse_args()
     if a.games <= 0 or a.workers <= 0 or not 0 <= a.seed_start < 2**31 - a.games:
         p.error('Use positive games and workers and a valid seed range')
@@ -238,9 +255,16 @@ def main():
     jobs = [(a.model, a.level, chunk, a.sample, a.on_item) for chunk in chunks]
     with mp.get_context('spawn').Pool(len(jobs)) as pool:
         games = sorted((g for part in pool.map(_play, jobs) for g in part), key=lambda g: g['seed'])
+    verdicts = None
+    if a.solvability:
+        rows = json.loads(a.solvability.read_text())['levels'].get(a.level, {}).get('seeds', [])
+        verdicts = {r['seed']: r for r in rows}
     summaries = []
     for game in games:
         s = dict(seed=game['seed'], stage=stage(game['summary']), **game['summary'])
+        if verdicts and game['seed'] in verdicts:
+            s['winnable'] = verdicts[game['seed']]['verdict'] == 'winnable'
+            s['why'] = verdicts[game['seed']]['why']
         summaries.append(s)
     funnel = {key: sum(s[key] for s in summaries) for key in ('wand_seen', 'picked', 'minotaur_seen', 'zapped', 'success')}
     ends = {status: sum(s['end_status'] == status for s in summaries) for status in ('TASK_SUCCESSFUL', 'DEATH', 'ABORTED')}
@@ -252,12 +276,13 @@ def main():
     policy = 'losowanie z rozkładu (generator seedowany seedem gry)' if a.sample else 'greedy'
     data = dict(title=f'{a.level}: {len(games)} gier', model=a.model, level=a.level, sample=a.sample,
                 subtitle=f'{a.model} · seedy {seeds[0]}–{seeds[-1]} · {policy}',
-                summaries=summaries, stages=list(STAGES) + ['wygrana'], coverage=coverage(games), examples=examples)
+                summaries=summaries, stages=list(STAGES) + ['wygrana'], coverage=coverage(games), examples=examples,
+                winnable=None if verdicts is None else sum(s.get('winnable', False) for s in summaries))
     attach_tiles(data, games)
     if a.json:
         write(a.json, json.dumps(dict(model=a.model, level=a.level, policy='sample' if a.sample else 'greedy',
                                       funnel=funnel, ends=ends, games=summaries), indent=1) + '\n')
-    print(write(a.out, page(f'Gry {a.level}', BODY, data, SCRIPT)))
+    print(write(a.out, page(f'Gry {a.level}', BODY, data, SCRIPT, a.lang)))
 
 
 if __name__ == '__main__':

@@ -237,6 +237,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('runs', nargs='+', type=Path, help='Run directories (with episodes.jsonl and metrics.jsonl)')
     p.add_argument('--out', type=Path, required=True, help='HTML report to write')
+    p.add_argument('--lang', choices=('pl', 'en'), default='pl', help='Language of the HTML page')
     p.add_argument('--window', type=int, default=100, help='Games per level in the rolling win rate')
     p.add_argument('--bins', type=int, default=300, help='Points per curve')
     a = p.parse_args()
@@ -259,7 +260,7 @@ def main():
     levels = [level for level in LEVELS if any(level in r['levels'] for r in runs)]
     data = dict(runs=runs, edges=edges, levels=levels, window=a.window, thresholds=THRESHOLDS,
                 metric_names=METRICS, config_diff=config_differences(runs))
-    print(write(a.out, page('Przebieg treningu', BODY, data, SCRIPT)))
+    print(write(a.out, page('Przebieg treningu', BODY, data, SCRIPT, a.lang)))
 
 
 if __name__ == '__main__':

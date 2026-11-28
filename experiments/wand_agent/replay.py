@@ -49,13 +49,15 @@ games.forEach((g, i) => {
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--model', nargs='+', required=True, help="Checkpoint path(s) or 'random'")
+    p.add_argument('--model', nargs='+', required=True,
+                   help="Checkpoint path(s), 'random' or 'oracle[:risky=1,jitter=0.15,detours=1,seed=381]' (solvability.py)")
     p.add_argument('--level', choices=LEVELS, required=True)
     p.add_argument('--seed', type=int, required=True)
     p.add_argument('--sample', action='store_true', help='PPO: draw actions from the policy instead of the most likely one')
     p.add_argument('--on-item', action='store_true',
                    help='Give the policy the extra "object under the player" input (found from the checkpoint by default)')
     p.add_argument('--out', type=Path, required=True, help='HTML viewer to write')
+    p.add_argument('--lang', choices=('pl', 'en'), default='pl', help='Language of the HTML page')
     p.add_argument('--json', type=Path, help='Also write the recorded games as JSON')
     a = p.parse_args()
     if not 0 <= a.seed < 2**31:
@@ -64,7 +66,7 @@ def main():
     games = []
     for model in a.model:
         agent = load_agent(model, seed=a.seed, sample=a.sample)
-        game = record_game(agent, a.level, a.seed, label=checkpoint_label(model) if model != 'random' else 'random',
+        game = record_game(agent, a.level, a.seed, label=model if model == 'random' or model.startswith('oracle') else checkpoint_label(model),
                            on_item=a.on_item)
         game['model'] = model
         games.append(game)
@@ -76,7 +78,7 @@ def main():
     data = attach_tiles(dict(title=title, subtitle=f"{', '.join(g['label'] for g in games)} · {policy}", games=games), games)
     if a.json:
         write(a.json, json.dumps(games, ensure_ascii=False) + '\n')
-    print(write(a.out, page(f'Gra {title}', BODY, data, SCRIPT)))
+    print(write(a.out, page(f'Gra {title}', BODY, data, SCRIPT, a.lang)))
 
 
 if __name__ == '__main__':

@@ -332,9 +332,20 @@ function prepareGame(g) {
     for (let k = 0; k < d.length; k += 2) glyphs[d[k]] = d[k + 1];
     g._glyphs.push(glyphs);
   }
-  // Crop to the cells that are ever drawn, plus a margin.
+  // The full map (true state, analysis only), same layout as the screen.
+  g._truth = null;
+  if (g.truth) {
+    let full = Uint16Array.from(g.truth.glyphs);
+    g._truth = [full];
+    for (const d of g.truth.diffs) {
+      full = full.slice();
+      for (let k = 0; k < d.length; k += 2) full[d[k]] = d[k + 1];
+      g._truth.push(full);
+    }
+  }
+  // Crop to the cells that are ever drawn (on screen or on the full map), plus a margin.
   let x0 = W, x1 = 0, y0 = H, y1 = 0;
-  for (const c of g._glyphs) for (let i = 0; i < N; i++) if (!isBlank(c[i])) {
+  for (const c of g._glyphs.concat(g._truth ? [g._truth[0]] : [])) for (let i = 0; i < N; i++) if (!isBlank(c[i])) {
     const x = i % W, y = (i / W) | 0;
     if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
@@ -352,7 +363,7 @@ function prepareGame(g) {
 }
 
 function Viewer(root, games) {
-  const st = { gi: 0, t: 0, playing: false, fps: 8, trail: true, heat: false, ascii: !TILES };
+  const st = { gi: 0, t: 0, playing: false, fps: 8, trail: true, heat: false, ascii: !TILES, truth: false };
   root.innerHTML = `
     <div class="tabs"></div>
     <div class="viewer">
@@ -375,6 +386,14 @@ function Viewer(root, games) {
           <label class="toggle"><input type="checkbox" data-k="trail" checked> ślad ostatnich 40 kroków</label>
           <label class="toggle"><input type="checkbox" data-k="heat"> mapa odwiedzin</label>
           <label class="toggle"><input type="checkbox" data-k="ascii"> ASCII</label>
+          <label class="toggle" data-k="truthbox" title="Prawdziwy stan poziomu odczytany z pamięci gry. Agent go nie widzi."><input type="checkbox" data-k="truth"> pełna mapa (prawdziwy stan)</label>
+        </div>
+        <div class="legend" data-k="truthlegend" style="display:none">
+          <span><span class="sw" style="background:#555"></span>przyciemnione: pole, którego agent nie widzi (ani nie pamięta)</span>
+          <span><span class="sw" style="background:#ffd600"></span>prawdziwa pozycja różdżki</span>
+          <span><span class="sw" style="background:#ff5a5a"></span>prawdziwa pozycja minotaura</span>
+          <span><span class="sw" style="background:#ff9f43"></span>droga minotaura od poprzedniej klatki, gdy zrobił więcej niż 1 krok (pole pośrednie: kwadrat)</span>
+          <span><span class="sw" style="background:#ff2d2d"></span>śmierć (×) i atak minotaura z ostatniej znanej pozycji (przerywana: ostatni krok nieznany)</span>
         </div>
         <div class="grid3" style="margin-top:28px">
           <div class="card"><h3 data-k="v0title">Wartość krytyka</h3><div data-k="v0chart"></div></div>
@@ -419,6 +438,8 @@ function Viewer(root, games) {
     st.t = Math.min(t ?? st.t, g.frames.length - 1);
     renderTabs();
     q('slider').max = g.frames.length - 1;
+    q('truthbox').style.display = g._truth ? '' : 'none';
+    q('truthlegend').style.display = g._truth && st.truth ? '' : 'none';
     const markers = g._events.map(e => ({ x: e.x, color: css(EVENT_COLORS[e.k]), label: e.label }));
     const pick = x => go(Math.round(x));
     const tipTitle = x => `decyzja ${Math.round(x)}`;
@@ -456,7 +477,31 @@ function Viewer(root, games) {
     const w = (x1 - x0 + 1) * cell, h = (y1 - y0 + 1) * cell;
     const ctx = setupCanvas(canvas, w, h);
     const px = x => (x - x0) * cell, py = y => (y - y0) * cell;
-    drawGlyphs(ctx, g._glyphs[t], W, g._box, cell, st.ascii);
+    const full = st.truth && g._truth;
+    drawGlyphs(ctx, full ? g._truth[t] : g._glyphs[t], W, g._box, cell, st.ascii);
+    if (full) {
+      // Dim what the agent does not see or remember: its own screen is blank there.
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const i = y * W + x;
+        if (isBlank(g._glyphs[t][i]) && !isBlank(g._truth[t][i])) ctx.fillRect(px(x), py(y), cell, cell);
+      }
+      // Squares the minotaur passed through since the previous frame (2 moves in one turn).
+      const prev = t > 0 ? g.frames[t - 1].true_minotaur : null;
+      if (prev && f.true_minotaur && f.minotaur_via && f.minotaur_via.length) {
+        const path = [prev, ...f.minotaur_via, f.true_minotaur], c = p => [px(p[0]) + cell / 2, py(p[1]) + cell / 2];
+        ctx.strokeStyle = '#ff9f43'; ctx.lineWidth = Math.max(2, cell / 8); ctx.setLineDash([3, 3]);
+        ctx.beginPath(); path.forEach((p, i) => { const [X, Y] = c(p); i ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); }); ctx.stroke();
+        ctx.setLineDash([]); ctx.lineWidth = 2;
+        for (const p of f.minotaur_via) ctx.strokeRect(px(p[0]) + cell * 0.2, py(p[1]) + cell * 0.2, cell * 0.6, cell * 0.6);
+      }
+      for (const [k, color] of [['true_wand', '#ffd600'], ['true_minotaur', '#ff5a5a']]) {
+        const p = f[k]; if (!p) continue;
+        ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.arc(px(p[0]) + cell / 2, py(p[1]) + cell / 2, cell * 0.62, 0, 7); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
     if (st.heat) {
       const counts = new Map(); let max = 1;
       for (let k = 0; k <= t; k++) { const key = g.frames[k].x + ',' + g.frames[k].y; const c = (counts.get(key) || 0) + 1; counts.set(key, c); max = Math.max(max, c); }
@@ -475,6 +520,23 @@ function Viewer(root, games) {
     }
     ctx.strokeStyle = '#ffd600'; ctx.lineWidth = 2;
     ctx.strokeRect(px(f.x) + 1, py(f.y) + 1, cell - 2, cell - 2);
+    if (f.death_at) {
+      // Death: the screen is cleared, so mark the square the player died on (and, on the
+      // full map, the minotaur's attack from its last known square).
+      const [X, Y] = [px(f.death_at[0]) + cell / 2, py(f.death_at[1]) + cell / 2], r = cell * 0.4;
+      if (f.death_at[0] !== f.x || f.death_at[1] !== f.y) {
+        ctx.strokeStyle = 'rgba(255,214,0,0.75)'; ctx.lineWidth = Math.max(2, cell / 7);
+        ctx.beginPath(); ctx.moveTo(px(f.x) + cell / 2, py(f.y) + cell / 2); ctx.lineTo(X, Y); ctx.stroke();
+      }
+      if (full && f.killer_from) {
+        const K = [px(f.killer_from[0]) + cell / 2, py(f.killer_from[1]) + cell / 2];
+        ctx.strokeStyle = '#ff5a5a'; ctx.lineWidth = Math.max(2, cell / 7);
+        if (!f.killer_adjacent) ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(K[0], K[1]); ctx.lineTo(X, Y); ctx.stroke(); ctx.setLineDash([]);
+      }
+      ctx.strokeStyle = '#ff2d2d'; ctx.lineWidth = Math.max(3, cell / 6);
+      ctx.beginPath(); ctx.moveTo(X - r, Y - r); ctx.lineTo(X + r, Y + r); ctx.moveTo(X + r, Y - r); ctx.lineTo(X - r, Y + r); ctx.stroke();
+    }
     renderPanel();
   }
 
@@ -489,6 +551,16 @@ function Viewer(root, games) {
     if (g.label) add('agent', g.label);
     add('polityka', g.policy === 'sample' ? 'losowanie z rozkładu' : 'greedy (argmax)');
     add('wynik gry', `${g.result.native_return.toFixed(2)} w ${g.result.steps} akcjach`);
+    if (st.truth && g._truth) {
+      const pos = p => p ? `(${p[0]}, ${p[1]})` : '–';
+      add('różdżka (prawda)', f.has_wand ? 'w ekwipunku' : pos(f.true_wand));
+      add('minotaur (prawda)', f.true_minotaur ? pos(f.true_minotaur) + (f.minotaur_visible ? '' : ', poza widokiem') : 'nie żyje');
+      if (f.minotaur_via && f.minotaur_via.length) add('minotaur szedł przez', f.minotaur_via.map(pos).join(' → '));
+      if (f.death_at && f.killer_from) add('atak minotaura', f.killer_adjacent
+        ? `z ${pos(f.killer_from)}, stał już obok`
+        : `ostatnio widziany na ${pos(f.killer_from)}; w turze ataku jeszcze się ruszył (tych kroków gra nie zapisuje)`);
+    }
+    if (f.death_at) add('śmierć', `na polu (${f.death_at[0]}, ${f.death_at[1]})` + (f.death_at[0] !== f.x || f.death_at[1] !== f.y ? ', po ostatnim ruchu' : ''));
     if (s) {
       add('akcja', `${actionLabel(g.actions[s.a])}${s.keys.length > 1 ? ' (klawisze ' + s.keys.split('').join(' ') + ')' : ''}`);
       if (s.values.length) add(g.value_heads === 2 ? 'wartości' : 'wartość', s.values.map(v => v.toFixed(3)).join(' / '));
@@ -535,6 +607,7 @@ function Viewer(root, games) {
   q('trail').onchange = e => { st.trail = e.target.checked; draw(); };
   q('heat').onchange = e => { st.heat = e.target.checked; draw(); };
   q('ascii').onchange = e => { st.ascii = e.target.checked; draw(); };
+  q('truth').onchange = e => { st.truth = e.target.checked; q('truthlegend').style.display = st.truth ? '' : 'none'; draw(); };
   document.addEventListener('keydown', e => {
     if (!root.isConnected || root.offsetParent === null || ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) && !['range', 'checkbox'].includes(e.target.type)) return;
     const step = e.shiftKey ? 10 : 1;
@@ -583,18 +656,24 @@ def attach_tiles(data, games, extra_glyphs=()):
     legend, glyphs = {}, set(extra_glyphs)
     for game in games:
         legend.update(game['map']['legend'])
-        glyphs.update(game['map']['glyphs'])
-        for diff in game['map']['diffs']:
-            glyphs.update(diff[1::2])
+        for stream in (game['map'], game.get('truth')):
+            if stream:
+                glyphs.update(stream['glyphs'])
+                for diff in stream['diffs']:
+                    glyphs.update(diff[1::2])
     data['legend'] = legend
     data['tiles'] = tile_atlas(glyphs)
     return data
 
 
-def page(title, body, data, script):
-    """One HTML file with the shared style, the chart helpers, data as JSON and a page script."""
+def page(title, body, data, script, lang='pl'):
+    """One HTML file with the shared style, the chart helpers, data as JSON and a page script.
+
+    lang='en' writes the English version (i18n.translate).
+    """
     payload = json.dumps(data, separators=(',', ':'), ensure_ascii=False).replace('</', '<\\/')
-    return f"""<!doctype html>
+    from .i18n import translate
+    return translate(f"""<!doctype html>
 <html lang="pl">
 <head>
 <meta charset="utf-8">
@@ -615,7 +694,7 @@ const DATA = JSON.parse(document.getElementById('data').textContent);
 </script>
 </body>
 </html>
-"""
+""", lang)
 
 
 def write(path, text):
