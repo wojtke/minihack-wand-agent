@@ -53,6 +53,7 @@ def _mlp(sizes):
 class RND(nn.Module):
     def __init__(self, obs_dim, hidden=256, output=64, gamma=0.99, update_proportion=0.25):
         super().__init__()
+        self.inputs = obs_dim  # observations may carry more inputs; only the first obs_dim are used
         self.target = _mlp([obs_dim, hidden, hidden, output])
         self.predictor = _mlp([obs_dim, hidden, hidden, hidden, output])
         for param in self.target.parameters():
@@ -63,10 +64,11 @@ class RND(nn.Module):
         self.discounted = None
 
     def _prepare(self, obs):
+        obs = obs[..., :self.inputs]
         return ((obs - self.obs_stats.mean) / self.obs_stats.var.sqrt().clamp_min(1e-8)).clamp(-5, 5)
 
     def update_obs_stats(self, obs):
-        self.obs_stats.update(obs.reshape(-1, obs.shape[-1]))
+        self.obs_stats.update(obs[..., :self.inputs].reshape(-1, self.inputs))
 
     def error(self, obs):
         """Prediction error per observation: obs [..., D] -> [...]."""

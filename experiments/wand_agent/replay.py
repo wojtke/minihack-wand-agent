@@ -56,6 +56,8 @@ def main():
     p.add_argument('--sample', action='store_true', help='PPO: draw actions from the policy instead of the most likely one')
     p.add_argument('--on-item', action='store_true',
                    help='Give the policy the extra "object under the player" input (found from the checkpoint by default)')
+    p.add_argument('--text', action='store_true',
+                   help='Give the policy the hashed game message input (found from the checkpoint by default)')
     p.add_argument('--out', type=Path, required=True, help='HTML viewer to write')
     p.add_argument('--lang', choices=('pl', 'en'), default='pl', help='Language of the HTML page')
     p.add_argument('--json', type=Path, help='Also write the recorded games as JSON')
@@ -67,7 +69,7 @@ def main():
     for model in a.model:
         agent = load_agent(model, seed=a.seed, sample=a.sample)
         game = record_game(agent, a.level, a.seed, label=model if model == 'random' or model.startswith('oracle') else checkpoint_label(model),
-                           on_item=a.on_item)
+                           on_item=a.on_item, text_input=a.text)
         game['model'] = model
         games.append(game)
         s = game['summary']

@@ -131,7 +131,7 @@ class Oracle:
     number of random squares to walk to before going for the wand. Bind the env with
     bind() after env.reset(); act() then ignores the observation.
     """
-    macro = on_item = sample = False
+    macro = on_item = text = sample = False
 
     def __init__(self, risky=False, jitter=0.0, detours=0, lure=True, lure_pick=1, margin=3, spot=None, seed=0):
         self.risky, self.jitter, self.detours = risky, jitter, detours

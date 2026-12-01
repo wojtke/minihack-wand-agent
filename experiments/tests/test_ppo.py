@@ -11,8 +11,8 @@ import torch
 from wand_agent.agents import PPOAgent, load_agent
 from wand_agent.features import DIM
 from wand_agent.native import KEYS
-from wand_agent.ppo import (ActorCritic, SelfImitation, compute_gae, level_mix, load_model, ppo_update,
-                            save_model, sil_update)
+from wand_agent.ppo import (ActorCritic, SelfImitation, check_config, compute_gae, entropy_coef, level_mix, load_model,
+                            ppo_update, save_model, sil_update)
 from wand_agent.rnd import RND, RunningMeanStd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -263,6 +263,20 @@ class LevelMixTests(unittest.TestCase):
         target, chance = level_mix(window, ['Medium', 'Pro'], 0.1)
         np.testing.assert_allclose(target, [0, 0.1, 0, 0.9])
         np.testing.assert_allclose(chance, [0, 0.1, 0, 0.9])  # unknown length: the mean of known ones
+
+
+class EntropyScheduleTests(unittest.TestCase):
+    def test_constant_by_default_and_linear_to_ent_final(self):
+        self.assertEqual([entropy_coef(dict(ent_coef=0.01, ent_final=None), i, 5) for i in (1, 5)], [0.01, 0.01])
+        c = dict(ent_coef=0.01, ent_final=0.001)
+        np.testing.assert_allclose([entropy_coef(c, i, 5) for i in range(1, 6)], [0.01, 0.00775, 0.0055, 0.00325, 0.001])
+        self.assertEqual(entropy_coef(c, 1, 1), 0.01)
+
+    def test_negative_entropy_bonus_is_refused(self):
+        c = json.loads((ROOT / 'configs/ppo.json').read_text())
+        with self.assertRaises(ValueError):
+            check_config({**c, 'lstm': 0, 'rnd': False, 'sil': False, 'macro': False, 'text': False, 'on_item': False,
+                          'adaptive_levels': False, 'ent_final': -0.1})
 
 
 class TrainingSmokeTests(unittest.TestCase):

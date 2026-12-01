@@ -28,6 +28,7 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
+from .features import TEXT_DIM
 from .rnd import RND
 from .native import LEVELS
 from .toy import MemoryCue
@@ -217,7 +218,7 @@ def _value_loss(values, old_values, targets, c):
     return 0.5 * errors.mean(0).sum()
 
 
-def ppo_update(model, optimizer, rollout, c, rng, rnd=None):
+def ppo_update(model, optimizer, rollout, c, rng, rnd=None, ent_coef=None):
     """Several epochs of clipped-objective minibatch updates on one rollout.
 
     rollout: dict of [T, N] tensors: obs [T, N, D], actions, logp, advantages,
@@ -243,7 +244,7 @@ def ppo_update(model, optimizer, rollout, c, rng, rnd=None):
                                     -adv * ratio.clamp(1 - c['clip_coef'], 1 + c['clip_coef'])).mean()
             value_loss = _value_loss(values, pick(rollout['values']), pick(rollout['returns']), c)
             entropy = dist.entropy().mean()
-            loss = policy_loss - c['ent_coef'] * entropy + c['vf_coef'] * value_loss
+            loss = policy_loss - (c['ent_coef'] if ent_coef is None else ent_coef) * entropy + c['vf_coef'] * value_loss
             if rnd is not None:
                 rnd_loss = rnd.loss(pick(rollout['next_obs']))
                 loss = loss + rnd_loss
@@ -350,10 +351,23 @@ def make_envs(c):
         return VectorEnv(c['games'], seed=c['seed'], visit_bonus=c['visit_bonus'], bonus_cap=c['bonus_cap'],
                          wand_bonus=c['wand_bonus'], death_penalty=c['death_penalty'],
                          align_bonus=c['align_bonus'], gamma=c['gamma'], macro=c['macro'],
-                         on_item=c['on_item'])
+                         on_item=c['on_item'], text=c['text'], frozen_penalty=c['frozen_penalty'],
+                         kill_bonus=c['kill_bonus'], drop_penalty=c['drop_penalty'],
+                         waste_penalty=c['waste_penalty'])
     if c['env'] == 'memory':
         return MemoryCue(c['num_envs'], seed=c['seed'], delay=c['delay'])
     return GymVector(c['env'], c['num_envs'], seed=c['seed'])
+
+
+def entropy_coef(c, iteration, iterations):
+    """Entropy bonus of this update: ent_coef, or linear from ent_coef to ent_final when ent_final is set.
+
+    A lower entropy bonus at the end makes the policy surer of its choices, so the greedy policy
+    of the checkpoint plays more like the sampled one that was trained.
+    """
+    if c['ent_final'] is None:
+        return c['ent_coef']
+    return c['ent_coef'] + (c['ent_final'] - c['ent_coef']) * (iteration - 1) / max(1, iterations - 1)
 
 
 def check_config(c):
@@ -364,6 +378,8 @@ def check_config(c):
         raise ValueError('Use at least one game')
     if not (0 <= c['gamma'] <= 1 and 0 <= c['gae_lambda'] <= 1 and c['clip_coef'] > 0 and c['learning_rate'] > 0):
         raise ValueError('Invalid gamma, gae_lambda, clip_coef or learning_rate')
+    if c['ent_coef'] < 0 or (c['ent_final'] is not None and c['ent_final'] < 0):
+        raise ValueError('ent_coef and ent_final must not be negative')
     if c['lstm'] < 0:
         raise ValueError('lstm must be 0 (off) or the number of LSTM units')
     if c['rnd'] and not 0 < c['rnd_update_proportion'] <= 1:
@@ -372,6 +388,8 @@ def check_config(c):
         raise ValueError('Self-imitation (sil) is implemented without memory only (lstm 0)')
     if c['macro'] and c['env'] != 'wod':
         raise ValueError('Macro-actions exist only for MiniHack (env wod)')
+    if (c['text'] or c['on_item']) and c['env'] != 'wod':
+        raise ValueError('The on_item and text inputs exist only for MiniHack (env wod)')
     if c['adaptive_levels'] and (c['env'] != 'wod' or not 0 <= c['min_level_share'] * len(set(c['games'])) <= 1):
         raise ValueError('adaptive_levels needs MiniHack (env wod) and min_level_share * levels in [0, 1]')
 
@@ -411,7 +429,9 @@ def progress(window):
     return out
 
 
-DEFAULTS = dict(lstm=0, wand_bonus=0.0, death_penalty=0.0, align_bonus=0.0, macro=False, on_item=False,
+DEFAULTS = dict(lstm=0, ent_final=None, wand_bonus=0.0, death_penalty=0.0, align_bonus=0.0, frozen_penalty=0.0,
+                kill_bonus=0.0, drop_penalty=0.0, waste_penalty=0.0,
+                macro=False, on_item=False, text=False,
                 adaptive_levels=False, min_level_share=0.05,
                 rnd=False, rnd_ext_coef=2.0, rnd_int_coef=1.0, rnd_gamma=0.99,
                 rnd_update_proportion=0.25, rnd_hidden=256, rnd_output=64,
@@ -432,14 +452,26 @@ def main():
     p.add_argument('--wand-bonus', type=float, help='Training reward for picking up a wand (shaping)')
     p.add_argument('--death-penalty', type=float, help='Training penalty for dying')
     p.add_argument('--align-bonus', type=float, help='Potential for holding a wand in line with a monster (shaping)')
+    p.add_argument('--frozen-penalty', type=float,
+                   help='Training penalty per input without game time after 2 such inputs in a row')
+    p.add_argument('--kill-bonus', type=float,
+                   help='Training reward, once per game, for the first "You kill" game message (shaping)')
+    p.add_argument('--drop-penalty', type=float,
+                   help='Training penalty per item that leaves the inventory, e.g. thrown (shaping)')
+    p.add_argument('--waste-penalty', type=float,
+                   help='Training penalty per game message of a wasted input, e.g. "What a strange direction!" (shaping)')
     p.add_argument('--macro', action=argparse.BooleanOptionalAction, help='Zap macro-actions instead of z and f')
     p.add_argument('--sil', action=argparse.BooleanOptionalAction, help='Self-imitation of won games on or off')
     p.add_argument('--ent-coef', type=float, help='Entropy bonus coefficient')
+    p.add_argument('--ent-final', type=float, help='Entropy bonus at the end of training, reached linearly from '
+                   'ent_coef (default: constant ent_coef)')
     p.add_argument('--clip-vloss', action=argparse.BooleanOptionalAction, help='Clip the value loss as in PPO')
     p.add_argument('--visit-bonus', type=float, help='Training reward per newly visited square')
     p.add_argument('--bonus-cap', type=float, help='Most visit bonus per game')
     p.add_argument('--on-item', action=argparse.BooleanOptionalAction,
                    help='Extra input: 1 when an object lies under the player')
+    p.add_argument('--text', action=argparse.BooleanOptionalAction,
+                   help='Extra input: hashed bag of words of the current and previous game message')
     p.add_argument('--adaptive-levels', action=argparse.BooleanOptionalAction,
                    help='Choose the level of each next game by recent win rate (levels of --games/--levels only)')
     p.add_argument('--min-level-share', type=float,
@@ -452,10 +484,13 @@ def main():
         c['games'] = [level for _ in range(a.envs_per_level) for level in a.levels]
     for key, value in (('steps', a.steps), ('seed', a.seed), ('games', a.games), ('lstm', a.lstm), ('rnd', a.rnd),
                        ('wand_bonus', a.wand_bonus), ('death_penalty', a.death_penalty),
-                       ('align_bonus', a.align_bonus), ('macro', a.macro), ('sil', a.sil), ('ent_coef', a.ent_coef),
+                       ('align_bonus', a.align_bonus), ('frozen_penalty', a.frozen_penalty),
+                       ('kill_bonus', a.kill_bonus), ('drop_penalty', a.drop_penalty),
+                       ('waste_penalty', a.waste_penalty),
+                       ('macro', a.macro), ('sil', a.sil), ('ent_coef', a.ent_coef), ('ent_final', a.ent_final),
                        ('clip_vloss', a.clip_vloss),
                        ('visit_bonus', a.visit_bonus), ('bonus_cap', a.bonus_cap),
-                       ('on_item', a.on_item), ('adaptive_levels', a.adaptive_levels),
+                       ('on_item', a.on_item), ('text', a.text), ('adaptive_levels', a.adaptive_levels),
                        ('min_level_share', a.min_level_share)):
         if value is not None:
             c[key] = value
@@ -488,7 +523,9 @@ def main():
     parameters = list(model.parameters())
     rnd = None
     if c['rnd']:
-        rnd = RND(envs.obs_dim, c['rnd_hidden'], c['rnd_output'], c['rnd_gamma'], c['rnd_update_proportion'])
+        # The curiosity bonus sees the inputs without the message, so text changes only what the policy sees.
+        rnd_inputs = envs.obs_dim - (TEXT_DIM if c['text'] else 0)
+        rnd = RND(rnd_inputs, c['rnd_hidden'], c['rnd_output'], c['rnd_gamma'], c['rnd_update_proportion'])
         parameters += list(rnd.predictor.parameters())
     optimizer = torch.optim.Adam(parameters, lr=c['learning_rate'], eps=1e-5)
     sil = SelfImitation(n, c['gamma'], c['sil_capacity']) if c['sil'] else None
@@ -559,7 +596,7 @@ def main():
                 rollout['advantages'], rollout['returns'] = advantages, returns
 
                 # 3. Learn from this rollout, then it is discarded.
-                stats = ppo_update(model, optimizer, rollout, c, rng, rnd)
+                stats = ppo_update(model, optimizer, rollout, c, rng, rnd, entropy_coef(c, iteration, iterations))
                 if sil is not None:
                     stats.update(sil_update(model, optimizer, sil, c, rng))
 
