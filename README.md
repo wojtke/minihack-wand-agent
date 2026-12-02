@@ -2,7 +2,7 @@
 
 One shared agent for four MiniHack tasks, with a short interactive introduction to the environment.
 
-**[Presentation and playable game](https://wojtke.github.io/minihack-wand-agent/)** — the original NLE engine runs entirely in the browser. No installation or game server is needed.
+**[Project website](https://wojtke.github.io/minihack-wand-agent/)** — both presentations, a playable game and recorded games of the trained agent. The original NLE engine runs entirely in the browser. No installation or game server is needed.
 
 ```text
 experiments/   wand_agent/, configs/, checkpoints/, tests/, pyproject.toml, setup.sh
@@ -113,7 +113,7 @@ From the repository root, Python **3.11.8+** is sufficient to assemble a local c
 ```sh
 python3 website/browser/build.py
 python3 -m http.server 8000 --directory .build/site
-# Open http://localhost:8000/#3
+# Open http://localhost:8000/presentation-1.html#3 (home page: http://localhost:8000/)
 ```
 
 The build downloads a versioned engine bundle, verifies its SHA-256 and per-file manifest, and combines it with the tracked website sources. The [Pages workflow](.github/workflows/pages.yml) does the same. Generated files stay in `.build/`; the release pinned in [source.json](website/browser/source.json) must remain available. Serving `website/` directly is insufficient. During play, all engine/data files come from the same static site; no backend or external game API is used.
@@ -128,7 +128,7 @@ python website/browser/build.py --rebuild
 python website/browser/native-traces.py
 node website/browser/check-parity.cjs
 # Optional UI/pixel checks: install Playwright and its browsers, serve .build/site, then:
-PRESENTATION_URL=http://localhost:8000/ node website/browser/check-ui.mjs
+PRESENTATION_URL=http://localhost:8000/presentation-1.html node website/browser/check-ui.mjs
 ```
 
 Rebuilding/parity needs the experiments environment because it uses MiniHack's data, renderer and reference policy; ordinary assembly/Pages does not. A rebuild creates `.build/browser-engine.tar.gz` and prints its checksum. Publish it as a new release asset and update `source.json` before deploying engine changes. The native oracle covers 28 games / 8,350 actions / 8,378 states; browser checks cover all levels, controls, restarts, failure recovery and rendered pixels. This is tested-trajectory parity, not proof for every possible game.
