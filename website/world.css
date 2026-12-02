@@ -1,0 +1,21 @@
+/* Home page as a full-screen game world. */
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#e8eaed;font-family:Menlo,Consolas,"Courier New",monospace}
+#world{position:fixed;inset:0;width:100vw;height:100vh;display:block;image-rendering:pixelated;cursor:pointer}
+.hud-top{position:fixed;top:0;left:0;right:0;display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:14px 18px;pointer-events:none}
+.hud-title{display:flex;flex-direction:column;gap:3px;background:rgba(0,0,0,.72);padding:9px 14px;border:1px solid #333}
+.hud-title b{font-size:17px;letter-spacing:.02em;color:#f3d36b}.hud-title span{font-size:12px;color:#aab}
+.hud-button{pointer-events:auto;color:#e8eaed;background:rgba(0,0,0,.72);border:1px solid #555;padding:9px 14px;font-size:13px;text-decoration:none}
+.hud-button:hover,.hud-button:focus-visible{border-color:#f3d36b;color:#f3d36b;outline:none}
+.hud-bottom{position:fixed;left:0;right:0;bottom:0;display:flex;flex-direction:column;align-items:stretch;pointer-events:none}
+.hud-message{pointer-events:auto;min-height:48px;display:flex;align-items:center;flex-wrap:wrap;gap:12px;background:rgba(0,0,0,.88);border-top:1px solid #333;padding:10px 18px;font-size:15px;line-height:1.4}
+.hud-message button{font:600 14px Menlo,Consolas,monospace;background:#f3d36b;color:#000;border:0;padding:6px 14px;cursor:pointer}
+.hud-message button:hover,.hud-message button:focus-visible{background:#fff;outline:none}
+.hud-help{background:#000;color:#778;font-size:12px;padding:4px 18px 8px}
+kbd{font:11px Menlo,Consolas,monospace;border:1px solid #555;border-radius:3px;padding:0 4px;color:#ccd}
+.noscript{position:fixed;inset:40% 0 auto;text-align:center}.noscript a{color:#f3d36b}
+@media (max-width:600px){.hud-title span,.hud-help{display:none}.hud-message{font-size:13px}}
+.hud-status{display:flex;justify-content:space-between;gap:16px;background:#000;padding:4px 18px 8px;font-size:12px}
+.hud-status #inventory{color:#f3d36b}
+.hud-status .hud-help{background:none;padding:0}
+.hud-buttons{display:flex;gap:8px;pointer-events:auto}
+button.hud-button{font:13px Menlo,Consolas,monospace;cursor:pointer}

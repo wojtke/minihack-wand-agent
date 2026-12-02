@@ -38,3 +38,7 @@ a.card:hover{border-color:var(--accent);box-shadow:0 4px 18px rgba(0,0,0,.08)}
   .hero,.cards,.cards.four,.results{grid-template-columns:1fr}
   .title-art{justify-content:flex-start}
 }
+
+.hero{grid-template-columns:1fr;min-height:0}
+.hero .lead{max-width:860px}
+@media (max-width:760px){.home .topbar .brand{display:none}}
