@@ -619,7 +619,14 @@ function Viewer(root, games) {
   });
   new ResizeObserver(() => draw()).observe(mapbox);
   if (TILES) TILES.whenReady(() => draw());
-  select(0, 0);
+  // The address can open a game at a decision with the full map on: ?game=0&t=307&truth=1
+  const params = new URLSearchParams(location.search);
+  select(Math.min(games.length - 1, Math.max(0, +params.get('game') || 0)), +params.get('t') || 0);
+  if (params.get('truth') === '1' && game()._truth) {
+    q('truth').checked = st.truth = true;
+    q('truthlegend').style.display = '';
+    draw();
+  }
   return { select: (i, t) => { play(false); select(i, t ?? 0); } };
 }
 """
