@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="MiniHack Wand of Death: a reinforcement learning project. Presentations, a playable browser game and recorded games of the trained agent.">
+  <title>MiniHack: Wand of Death · Overview</title>
+  <link rel="icon" type="image/png" sizes="16x16" href="assets/icon-wand.png">
+  <link rel="stylesheet" href="style.css?v=site-nav"><link rel="stylesheet" href="home.css?v=overview">
+</head>
+<body class="home">
+  <header class="topbar"><a class="brand" href="overview.html">MiniHack: Wand of Death</a>
+    <nav class="site-nav" aria-label="Site"><a href="index.html">Home</a><a href="overview.html" aria-current="page">Overview</a><a href="presentation-1.html">1 · Environment</a><a href="presentation-2.html">2 · Trained agents</a><a href="presentation-1.html#5">Play</a></nav></header>
+  <main class="home-main">
+    <section class="hero">
+      <div>
+        <h1>MiniHack: Wand of Death</h1>
+        <p class="lead">A reinforcement learning agent that explores a dungeon, finds a wand of death and uses it against a minotaur, on four levels of increasing difficulty.</p>
+        <p class="authors">Piotr Iśtok, Wojciech Jasiński · Reinforcement Learning project, 2026</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="presentations">
+      <h2 id="presentations">Presentations</h2>
+      <div class="cards">
+        <a class="card" href="presentation-1.html">
+          <img src="assets/level-easy.png" alt="">
+          <span class="step">1 · October 2026</span>
+          <b>Environment and plan</b>
+          <span>The task and its four levels, actions, observations and rewards, a random agent, the plan, and the game to play in the browser.</span>
+        </a>
+        <a class="card" href="presentation-2.html">
+          <img src="assets/level-pro.png" alt="">
+          <span class="step">2 · December 2026</span>
+          <b>Trained agents</b>
+          <span>PPO from a macro-action agent to one that reads the game message and remembers: learning curves, what mattered and why it still loses.</span>
+        </a>
+        <div class="card soon">
+          <img src="assets/level-hard.png" alt="">
+          <span class="step">3 · coming</span>
+          <b>Research question</b>
+          <span>Experiments for the question we receive after presentation 2.</span>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="results">
+      <h2 id="results">Best agent so far</h2>
+      <div class="results">
+        <div><span>Easy</span><b>200/200</b></div>
+        <div><span>Medium</span><b>200/200</b></div>
+        <div><span>Hard</span><b>169/200</b><small>every winnable game</small></div>
+        <div><span>Pro</span><b>123/200</b><small>195 winnable</small></div>
+      </div>
+      <p class="note">PPO with the game message as input and an LSTM memory, no hand-made actions or flags. Wins out of 200 evaluation games per level on seeds never used in training.</p>
+    </section>
+
+    <section aria-labelledby="watch">
+      <h2 id="watch">Watch the agent play</h2>
+      <p class="note">Recorded evaluation games, step by step, with the agent's action probabilities. “Full map” shows what the agent cannot see.</p>
+      <div class="cards four">
+        <a class="card small" href="assets/progress/demo-pro-1.html"><b>Pro: a win</b><span>finds the wand, reads the message, zaps the minotaur</span></a>
+        <a class="card small" href="assets/progress/demo-pro-7.html?truth=1"><b>Pro: an unseen minotaur</b><span>killed before it ever saw the minotaur</span></a>
+        <a class="card small" href="assets/progress/demo-hard-wall.html?truth=1"><b>Hard: wand in the wall</b><span>a game no one can win</span></a>
+        <a class="card small" href="assets/progress/demo-oracle-pro-60.html?t=307&amp;truth=1"><b>Pro: the oracle</b><span>a scripted player that sees through walls lures the minotaur away</span></a>
+      </div>
+    </section>
+  </main>
+  <footer class="home-footer">MiniHack Wand of Death · NetHack Learning Environment · Iśtok, Jasiński</footer>
+</body>
+</html>

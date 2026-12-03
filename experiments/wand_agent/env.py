@@ -14,9 +14,30 @@ All extra rewards default to 0 and never enter native_return or evaluation:
   same row, column or diagonal (a straight line a wand ray can travel), else 0.
   Phi is 0 after the game ends, so the shaping sums to at most -Phi(start) over
   a game and cannot be farmed by stepping in and out of line.
+- frozen_penalty: -frozen_penalty for every input that takes no game time (the turn
+  counter does not move) after the first FROZEN_FREE such inputs in a row. A valid zap
+  is z, f (both take no time) and a direction, so it is never charged; answering a
+  prompt wrongly, walking into a wall or cancelling over and over is. Natively such
+  inputs cost only -0.01, so with gamma 0.99 stopping the clock forever costs about as
+  much as dying, while the monster never moves; this makes it clearly worse.
+- kill_bonus: +kill_bonus once per game, read from the game message: the first message
+  with "You kill" (e.g. "You kill the minotaur!"). The native reward pays only at the
+  stairs, long after the shot; this pays the shot that removes the monster.
+- drop_penalty: -drop_penalty for every inventory item that leaves the inventory
+  (thrown flint stones, the thrown sling), counted from the public inventory strings.
+  Throwing takes game time, so frozen_penalty does not see it; it never kills the
+  minotaur (at most 3 hits in 40 Easy games of throwing at it in line, all deaths).
+  Zapping uses a charge, not an item, and is not charged.
+- waste_penalty: -waste_penalty for every input whose game message says it did nothing
+  (WASTE_MESSAGES: a cancelled throw or zap, z without a wand, picking up nothing, a wall).
+  Unlike frozen_penalty it is charged from the first such input and also when the input
+  takes game time (a zap that fizzles in a strange direction).
 
 on_item=True adds one observation input: 1 when a remembered object lies under
 the player (its glyph is hidden by the player's), e.g. standing on the wand.
+
+text=True adds the game message as input: a hashed bag of words of the message of
+this observation and of the previous one (features.encode_message), after on_item.
 
 macro=True replaces the native inputs z and f by eight "zap the wand in
 direction d" actions (17 in all: kljhunby, pick up, zap kljhunby). Each one
@@ -25,26 +46,37 @@ does not appear or the game ends. Every native input still counts against the
 action limit and its time penalty, so evaluation is on the same native game.
 """
 import numpy as np
+from nle import nethack
+
 from .features import MONSTER, PublicMemory
 from .native import HORIZONS, KEYS, make_env, text
 from .terminal import FinalObservation
 
 DIRECTIONS = 'kljhunby'
 MACRO_NAMES = tuple(DIRECTIONS + ',') + tuple('z' + d for d in DIRECTIONS)
+FROZEN_FREE = 2  # inputs without game time in a row that are not charged (z, f of a zap)
+# Game messages of inputs that did nothing (waste_penalty).
+WASTE_MESSAGES = ('What a strange direction', "You don't have anything to zap", 'Never mind',
+                  'That is a silly thing to zap', 'There is nothing here to pick up', "It's a wall",
+                  'The stairs are solidly fixed', "You don't have that object")
 
 
 class AgentEnv:
     def __init__(self, level, visit_bonus=0.0, bonus_cap=2.0, wand_bonus=0.0, death_penalty=0.0,
-                 align_bonus=0.0, gamma=0.99, macro=False, on_item=False):
-        if min(visit_bonus, bonus_cap, wand_bonus, death_penalty, align_bonus) < 0:
+                 align_bonus=0.0, gamma=0.99, macro=False, on_item=False, text=False,
+                 frozen_penalty=0.0, kill_bonus=0.0, drop_penalty=0.0, waste_penalty=0.0):
+        if min(visit_bonus, bonus_cap, wand_bonus, death_penalty, align_bonus, frozen_penalty,
+               kill_bonus, drop_penalty, waste_penalty) < 0:
             raise ValueError('Bonuses and penalties must be nonnegative')
         if not 0 <= gamma <= 1:
             raise ValueError('gamma must be in [0, 1]')
         self.level, self.visit_bonus, self.bonus_cap = level, visit_bonus, bonus_cap
         self.wand_bonus, self.death_penalty = wand_bonus, death_penalty
         self.align_bonus, self.gamma, self.macro = align_bonus, gamma, macro
-        self.on_item = on_item
-        self.obs_dim = PublicMemory(on_item).dim
+        self.on_item, self.text = on_item, text
+        self.frozen_penalty = frozen_penalty
+        self.kill_bonus, self.drop_penalty, self.waste_penalty = kill_bonus, drop_penalty, waste_penalty
+        self.obs_dim = PublicMemory(on_item, text).dim
         self.native = FinalObservation(make_env(level))
         assert ''.join(chr(int(a)) for a in self.native.unwrapped.actions) == KEYS
         assert self.native.unwrapped._max_episode_steps == HORIZONS[level]
@@ -56,12 +88,15 @@ class AgentEnv:
 
     def reset(self, seed):
         self.raw, _ = self.native.reset(seed=seed)
-        self.memory = PublicMemory(self.on_item)
+        self.memory = PublicMemory(self.on_item, self.text)
         self.elapsed = 0
         self.total = self.bonus_total = self.shaping_total = 0.0
         self.has_wand = has_wand(self.raw)
         self.potential = self._potential()
         self.visited = {tuple(map(int, self.raw['blstats'][:2]))}
+        self.frozen = 0  # inputs in a row that took no game time
+        self.killed = False
+        self.items = inventory_count(self.raw)
         self.active = True
         return self.memory.encode(self.raw)
 
@@ -94,6 +129,7 @@ class AgentEnv:
         if 'What do you want to' not in message and 'In what direction?' not in message:
             self.memory.command = key if key in 'zf' else None
         self.memory.previous_mode = self.memory.mode(self.raw)
+        turn = int(self.raw['blstats'][nethack.NLE_BL_TIME])
         self.raw, reward, term, trunc, info = self.native.step(index)
         self.elapsed += 1
         self.memory.previous_action = index
@@ -115,6 +151,21 @@ class AgentEnv:
             self.potential = potential
         if done and info['end_status'].name == 'DEATH':
             shaping -= self.death_penalty
+        if self.kill_bonus and not self.killed and 'You kill' in text(self.raw['message']):
+            self.killed = True
+            shaping += self.kill_bonus
+        if self.waste_penalty and not done:
+            after = text(self.raw['message'])
+            if any(m in after for m in WASTE_MESSAGES):
+                shaping -= self.waste_penalty
+        if self.drop_penalty and not done:
+            items = inventory_count(self.raw)
+            shaping -= self.drop_penalty * max(0, self.items - items)
+            self.items = items
+        if not done:
+            self.frozen = self.frozen + 1 if int(self.raw['blstats'][nethack.NLE_BL_TIME]) == turn else 0
+            if self.frozen > FROZEN_FREE:
+                shaping -= self.frozen_penalty
         self.total += float(reward)
         self.bonus_total += bonus
         self.shaping_total += shaping
@@ -133,6 +184,16 @@ class AgentEnv:
 
 def has_wand(raw):
     return any(b'wand' in bytes(row) for row in raw['inv_strs'])
+
+
+def inventory_count(raw):
+    """Number of items in the inventory: the leading count of a stack ('15 uncursed flint stones'), else 1."""
+    total = 0
+    for row, letter in zip(raw['inv_strs'], raw['inv_letters']):
+        if letter:
+            words = bytes(row).split(b'\0', 1)[0].split(maxsplit=1)
+            total += int(words[0]) if words and words[0].isdigit() else 1
+    return total
 
 
 def aligned(raw):

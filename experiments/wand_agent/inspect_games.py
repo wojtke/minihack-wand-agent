@@ -24,10 +24,11 @@ from .viz_html import attach_tiles, page, write
 
 
 def _play(job):
-    model, level, seeds, sample, on_item = job
+    model, level, seeds, sample, on_item, text_input = job
     torch.set_num_threads(1)
     agent = load_agent(model, seed=seeds[0], sample=sample)
-    return [record_game(agent, level, seed, label=f'{level} {seed}', on_item=on_item) for seed in seeds]
+    return [record_game(agent, level, seed, label=f'{level} {seed}', on_item=on_item, text_input=text_input)
+            for seed in seeds]
 
 
 def coverage(games):
@@ -242,6 +243,8 @@ def main():
     p.add_argument('--examples', type=int, default=6, help='Games embedded with the step-by-step viewer')
     p.add_argument('--on-item', action='store_true',
                    help='Give the policy the extra "object under the player" input (found from the checkpoint by default)')
+    p.add_argument('--text', action='store_true',
+                   help='Give the policy the hashed game message input (found from the checkpoint by default)')
     p.add_argument('--out', type=Path, required=True, help='HTML report to write')
     p.add_argument('--lang', choices=('pl', 'en'), default='pl', help='Language of the HTML page')
     p.add_argument('--json', type=Path, help='Also write per-game summaries as JSON')
@@ -252,7 +255,7 @@ def main():
         p.error('Use positive games and workers and a valid seed range')
     seeds = list(range(a.seed_start, a.seed_start + a.games))
     chunks = [seeds[i::a.workers] for i in range(a.workers) if seeds[i::a.workers]]
-    jobs = [(a.model, a.level, chunk, a.sample, a.on_item) for chunk in chunks]
+    jobs = [(a.model, a.level, chunk, a.sample, a.on_item, a.text) for chunk in chunks]
     with mp.get_context('spawn').Pool(len(jobs)) as pool:
         games = sorted((g for part in pool.map(_play, jobs) for g in part), key=lambda g: g['seed'])
     verdicts = None

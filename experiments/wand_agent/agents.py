@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from .env import MACRO_NAMES
-from .features import ON_ITEM_DIM
+from .features import layout
 from .native import KEYS
 from .network import load as load_q_network
 
@@ -21,6 +21,7 @@ from .network import load as load_q_network
 class Agent(Protocol):
     macro: bool  # True: act() indexes env.MACRO_NAMES instead of KEYS
     on_item: bool  # True: observations carry the extra "object under the player" input
+    text: bool  # True: observations carry the hashed game message (features.encode_message)
 
     def reset(self) -> None: ...
 
@@ -29,7 +30,7 @@ class Agent(Protocol):
 
 class RandomAgent:
     """Uniform over the 11 inputs: the baseline every method must beat."""
-    macro = on_item = False
+    macro = on_item = text = False
 
     def __init__(self, seed=0):
         self.rng = np.random.default_rng(seed)
@@ -43,7 +44,7 @@ class RandomAgent:
 
 class QAgent:
     """Greedy policy of a Double DQN checkpoint (no exploration)."""
-    macro = on_item = False
+    macro = on_item = text = False
 
     def __init__(self, network):
         self.network = network
@@ -65,7 +66,8 @@ class PPOAgent:
         self.model, self.sample = model, sample
         # A policy with 17 outputs was trained on zap macro-actions (env.MACRO_NAMES).
         self.macro = model.meta['n_actions'] == len(MACRO_NAMES)
-        self.on_item = model.meta['obs_dim'] == ON_ITEM_DIM
+        # The number of inputs tells which optional inputs it was trained with (463, +1 on_item, +128 text).
+        self.on_item, self.text = layout(model.meta['obs_dim'])
         self.generator = torch.Generator().manual_seed(seed)
         self.reset()
 
@@ -90,6 +92,7 @@ def load_agent(spec, seed=0, sample=False):
     The oracle (solvability.Oracle) reads the true level state, so it is for analysis
     and replays only, e.g. 'oracle:risky=1,jitter=0.15,detours=1,seed=381'.
     """
+    spec = str(spec)  # a checkpoint may be given as a Path
     if spec == 'random':
         return RandomAgent(seed)
     if spec == 'oracle' or spec.startswith('oracle:'):

@@ -5,7 +5,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 const engines = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const url = process.env.PRESENTATION_URL || 'http://localhost:8000/';
+const url = process.env.PRESENTATION_URL || 'http://localhost:8000/presentation-1.html';
 const selected = (process.env.BROWSERS || 'chromium,firefox,webkit').split(',');
 const cases = JSON.parse(fs.readFileSync(path.join(root, '.build/native-traces.json')))
   .filter(c => c.kind === 'policy' && c.seed === 0)

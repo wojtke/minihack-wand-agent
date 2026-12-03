@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="MiniHack Wand of Death, presentation 2: trained PPO agents, learning curves, what mattered and why the agent still loses.">
+  <title>MiniHack: Wand of Death · Trained agents</title>
+  <link rel="icon" type="image/png" sizes="16x16" href="assets/icon-wand.png">
+  <link rel="stylesheet" href="style.css?v=site-nav"><link rel="stylesheet" href="progress.css?v=7">
+</head>
+<body>
+  <header class="topbar"><a class="brand" href="index.html">MiniHack: Wand of Death</a><div class="view-tools"><nav class="site-nav" aria-label="Site"><a href="index.html">Home</a><a href="overview.html">Overview</a><a href="presentation-1.html">1 · Environment</a><a href="presentation-2.html" aria-current="page">2 · Trained agents</a><a href="presentation-1.html#5">Play</a></nav><button id="fullscreen" class="quiet">Full screen</button></div></header>
+  <main id="deck">
+
+    <section class="slide" data-title="Title">
+      <div class="title-block">
+        <div class="title-text">
+          <h1>MiniHack: Wand of Death</h1>
+          <p class="lead">Trained agents: from macro-actions to reading the game</p>
+          <p class="authors">Piotr Iśtok, Wojciech Jasiński</p>
+        </div>
+        <div class="title-art" aria-hidden="true">
+          <img class="sprite player" src="assets/icon-player.png" alt="">
+          <img class="sprite wand" src="assets/icon-wand.png" alt="">
+          <img class="sprite minotaur" src="assets/icon-minotaur.png" alt="">
+        </div>
+      </div>
+    </section>
+
+    <section class="slide" data-title="Task recap">
+      <h2>Task recap</h2>
+      <p class="subtitle">Find the wand of death, kill the minotaur, reach the staircase. One agent for all four levels.</p>
+      <div class="level-strip">
+        <figure><img src="assets/level-easy.png" alt="Easy level"><figcaption><b>Easy</b> · wand in inventory · kill the minotaur · 50 actions</figcaption></figure>
+        <figure><img src="assets/level-medium.png" alt="Medium level"><figcaption><b>Medium</b> · pick up the wand · 150 actions</figcaption></figure>
+        <figure><img src="assets/level-hard.png" alt="Hard level"><figcaption><b>Hard</b> · find the wand, minotaur awake · 400 actions</figcaption></figure>
+        <figure><img src="assets/level-pro.png" alt="Pro level"><figcaption><b>Pro</b> · wand hidden in a maze · 1,000 actions</figcaption></figure>
+      </div>
+      <dl class="facts">
+        <div><dt>Actions</dt><dd>11 native inputs: 8 directions, pick up, zap, fire. A zap is three inputs: <code>z</code>, the wand, a direction.</dd></div>
+        <div><dt>Reward</dt><dd>+1 for success, 0 otherwise, −0.01 when game time does not advance.</dd></div>
+        <div><dt>Evaluation</dt><dd>200 games per level on seeds never used in training, native reward only, greedy policy.</dd></div>
+      </dl>
+    </section>
+
+    <section class="slide" data-title="Timeline">
+      <h2>What we did since presentation 1</h2>
+      <p class="subtitle">Each step kept what worked before. Bars: Pro wins out of 200 evaluation games.</p>
+      <ol class="timeline">
+        <li><span class="what"><b>Random agent, Double DQN</b> (presentation 1)</span><span class="levels">Easy, Medium, Hard 169 · Pro 0</span><span class="bar" style="--v:0"></span><span class="num">0</span></li>
+        <li><span class="what"><b>PPO</b>, own implementation</span><span class="levels">Easy only</span><span class="bar" style="--v:0"></span><span class="num">0</span></li>
+        <li><span class="what">+ <b>RND</b> curiosity bonus</span><span class="levels">Medium solved</span><span class="bar" style="--v:0"></span><span class="num">0</span></li>
+        <li><span class="what">+ training rewards: wand pick-up, death penalty</span><span class="levels">Hard 169 (ceiling)</span><span class="bar" style="--v:0"></span><span class="num">0</span></li>
+        <li><span class="what">+ zap macro-action, “item under player” flag</span><span class="levels">first Pro wins with sampled actions</span><span class="bar" style="--v:14"></span><span class="num">14</span></li>
+        <li><span class="what">+ <b>adaptive level mix</b></span><span class="levels">first greedy Pro wins</span><span class="bar" style="--v:114"></span><span class="num">114</span></li>
+        <li><span class="what">30M steps × 4 seeds</span><span class="levels">milestone result</span><span class="bar" style="--v:118"></span><span class="num">118</span></li>
+        <li class="divider"><span>Milestone meeting: try without the macro-action → native inputs only, no hand-made flags</span></li>
+        <li><span class="what">+ game message as input</span><span class="levels">greedy unstable (3–90)</span><span class="bar" style="--v:47"></span><span class="num">47</span></li>
+        <li><span class="what">+ kill bonus, drop penalty</span><span class="levels"></span><span class="bar" style="--v:105"></span><span class="num">105</span></li>
+        <li class="final"><span class="what">★ + <b>LSTM memory</b> (current best)</span><span class="levels">7 of 8 seeds</span><span class="bar" style="--v:117"></span><span class="num">117</span></li>
+      </ol>
+    </section>
+
+    <section class="slide" data-title="Agent without flags">
+      <h2>The agent reads the game instead of using flags</h2>
+      <p class="subtitle">Same PPO algorithm. We removed two hand-made helpers and gave the agent the words of the game message and a memory.</p>
+      <div class="two-cols">
+        <article>
+          <h3>Before</h3>
+          <ul class="plain">
+            <li><b>Zap macro-action:</b> one action did <code>z</code>, wand, direction.</li>
+            <li><b>“Item under player” flag:</b> a hand-made input telling the agent it stands on the wand.</li>
+            <li><b>No message words:</b> only the type of question the game asks, as one of 5 categories.</li>
+            <li><b>No memory:</b> MLP policy.</li>
+          </ul>
+        </article>
+        <article>
+          <h3>Now</h3>
+          <ul class="plain">
+            <li><b>Native inputs only:</b> the agent must learn the sequence <code>z</code> → wand → direction from the prompts.</li>
+            <li><b>Game message as input:</b> bag of words of the current and previous message, hashed to 64 numbers each.</li>
+            <li><b>LSTM (128 units):</b> remembers what happened, so it no longer needs random actions to escape loops.</li>
+          </ul>
+          <div class="messages">
+            <span>You see here a brass wand.</span><span>What do you want to zap? [f or ?*]</span><span>In what direction?</span><span>You kill the minotaur!</span>
+          </div>
+        </article>
+      </div>
+      <p class="base-input"><b>Unchanged in both:</b> 463 numbers from the public observation: the 9×9 map around the player, nearest items, stairs and monsters, inventory, health, previous action and the type of question the game is asking (none · which item to zap · which direction · which other item · yes/no).</p>
+    </section>
+
+    <section class="slide" data-title="Metrics">
+      <h2>What we measure</h2>
+      <p class="subtitle">Evaluation tells how good the agent is. Training statistics tell whether learning is healthy.</p>
+      <div class="two-cols">
+        <article>
+          <h3>Evaluation (200 new games per level)</h3>
+          <dl class="metric-list">
+            <div><dt>Win rate</dt><dd>with a 95% interval; the only number we compare.</dd></div>
+            <div><dt>How games end</dt><dd>win · killed by the minotaur · killed by its own ray · action limit.</dd></div>
+            <div><dt>Event funnel</dt><dd>wand seen → picked up → minotaur seen → zapped.</dd></div>
+            <div><dt>Greedy vs sampled</dt><dd>best action vs actions drawn from the policy; a gap means the policy relies on randomness.</dd></div>
+          </dl>
+        </article>
+        <article>
+          <h3>Training (every update)</h3>
+          <dl class="metric-list">
+            <div><dt>Training win rate</dt><dd>last 100 training games per level.</dd></div>
+            <div><dt>Entropy</dt><dd>how much the policy still tries different actions.</dd></div>
+            <div><dt>KL, clip fraction</dt><dd>how much one PPO update changes the policy.</dd></div>
+            <div><dt>Explained variance</dt><dd>how well the critic predicts the outcome of a game.</dd></div>
+            <div><dt>Level share</dt><dd>how many steps the adaptive mix gives to each level.</dd></div>
+          </dl>
+        </article>
+      </div>
+    </section>
+
+    <section class="slide" data-title="Learning curves">
+      <h2>Learning curves over seeds</h2>
+      <p class="subtitle">Line: mean over seeds; band: min–max. Training games use sampled actions, so these are not evaluation results.</p>
+      <div class="chart-row">
+        <img class="chart" src="assets/progress/curves.svg?v=2" alt="Learning curves: Medium and Pro training win rate, policy entropy and critic explained variance over 30 million steps">
+        <div class="chart-side">
+          <p class="legend"><span class="k blue">LSTM + message, 7 seeds</span><span class="k red">LSTM seed 4 (never learned)</span><span class="k grey">earlier agent with macro-action and flag, 4 seeds</span><span class="k green">random agent</span></p>
+          <dl class="side-facts">
+            <div><dt>Same end result</dt><dd>Pro 56% vs 59% of training games; evaluation 117 vs 118 wins.</dd></div>
+            <div><dt>Slower start</dt><dd>Medium takes ~2M steps instead of under 1M: the zap sequence must be learned.</dd></div>
+            <div><dt>More decisive policy</dt><dd>Entropy ends at 0.37 vs 0.78: with memory, greedy and sampled play score the same.</dd></div>
+            <div><dt>1 of 8 seeds fails</dt><dd>Seed 4 never presses zap and stays at 0% on every level.</dd></div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="slide" data-title="What mattered">
+      <h2>What mattered most</h2>
+      <p class="subtitle">Training-only changes; evaluation always uses the native reward.</p>
+      <table class="result-table levers">
+        <thead><tr><th>Change</th><th>What it fixed</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td>RND curiosity bonus</td><td>never picking up the wand on Medium</td><td>Medium 0 → 200</td></tr>
+          <tr><td>Wand bonus + death penalty</td><td>dying early was as good as playing</td><td>Hard 0 → 169 (ceiling)</td></tr>
+          <tr><td>Adaptive level mix</td><td>Pro got too little training</td><td>Pro 0 → 114</td></tr>
+          <tr><td>Penalty for stopping the clock</td><td>endless prompt loops without the macro</td><td>action-limit games 36% → 8%</td></tr>
+          <tr><td>Kill bonus (“You kill”)</td><td>shooting next to the minotaur</td><td>aim at minotaur in line 43% → 96%</td></tr>
+          <tr><td>Drop penalty (item leaves inventory)</td><td>throwing flint stones</td><td>6,717 → ~450 throws</td></tr>
+          <tr><td>LSTM memory</td><td>greedy loops</td><td>Pro greedy 105 → 117</td></tr>
+        </tbody>
+      </table>
+      <p class="warn"><b>What hurt:</b> stronger penalties for “doing nothing” (0.05 for a stopped clock, 0.01 per wasted message). Fewer loops, but the agent takes risks instead: deaths by the minotaur 27 → 72.</p>
+    </section>
+
+    <section class="slide" data-title="Results">
+      <h2>Results against our goal</h2>
+      <p class="subtitle">Wins out of 200 evaluation games, greedy policy, mean over seeds.</p>
+      <table class="result-table goals">
+        <thead><tr><th></th><th>Easy</th><th>Medium</th><th>Hard</th><th>Pro</th></tr></thead>
+        <tbody>
+          <tr><th>Goal (presentation 1)</th><td>~100%</td><td>~100%</td><td>~80%</td><td>some wins</td></tr>
+          <tr><th>Random agent</th><td>6%</td><td>0</td><td>0</td><td>0</td></tr>
+          <tr><th>Macro-action + flag, 4 seeds</th><td>200</td><td>200</td><td>161–169</td><td>113–123</td></tr>
+          <tr class="best"><th>Message + LSTM, 7 seeds</th><td>200</td><td>200</td><td><b>169</b> every seed</td><td><b>109–123</b> (mean 117)</td></tr>
+          <tr><th>Winnable games</th><td>200</td><td>200</td><td>169</td><td>195</td></tr>
+        </tbody>
+      </table>
+      <p class="small-note">Hard: in 31 of 200 games the wand spawns inside a wall and cannot be picked up. Pro: 195 games are proven winnable by a scripted player that sees the true state.</p>
+    </section>
+
+    <section class="slide" data-title="Demo">
+      <h2>Demo: best agent (LSTM, seed 2)</h2>
+      <p class="subtitle">Recorded evaluation games, step by step. The full map shows what the agent cannot see.</p>
+      <div class="demo-grid">
+        <button class="demo-slot" data-src="assets/progress/demo-pro-1.html" data-title="Pro, game 1: a win"><img src="assets/level-pro.png" alt=""><span class="demo-text"><b>Pro, game 1: a win</b><span>finds the wand, reads the message, zaps the minotaur</span><span class="open">▶ Open game viewer</span></span></button>
+        <button class="demo-slot" data-src="assets/progress/demo-pro-7.html?truth=1" data-title="Pro, game 7: killed by a minotaur it never saw"><img src="assets/level-pro.png" alt=""><span class="demo-text"><b>Pro, game 7: killed by a minotaur it never saw</b><span>full map on: the minotaur waits behind the corner</span><span class="open">▶ Open game viewer</span></span></button>
+      </div>
+      <dl class="facts">
+        <div><dt>Best configuration</dt><dd>Message + LSTM + kill and drop rewards: no hand-made actions or flags, same result.</dd></div>
+        <div><dt>Goal reached?</dt><dd>Yes: every winnable game on Easy, Medium and Hard; ~60% of Pro.</dd></div>
+        <div><dt>Sensible behaviour?</dt><dd>Mostly: explores, reads “You see here … wand”, aims straight at the minotaur. Still throws flint at times and loops.</dd></div>
+      </dl>
+    </section>
+
+    <section class="slide" data-title="Why it still loses">
+      <h2>Why the agent still loses</h2>
+      <p class="subtitle">Part of the losses come from how the game is built, part from the agent.</p>
+      <div class="two-cols">
+        <article>
+          <h3>The game</h3>
+          <ul class="plain">
+            <li><b>Wand inside a wall</b> (Hard, 31 of 200): no one can win these games.</li>
+            <li><b>The minotaur always knows where the player is</b>, also through walls, and waits behind corners. Many deaths happen before the agent ever sees it.</li>
+            <li><b>Pro is a single corridor:</b> a minotaur between the agent and the wand cannot be passed.</li>
+            <li>A player that sees through walls can lure the minotaur away and win 195 of 200.</li>
+          </ul>
+        </article>
+        <article>
+          <h3>The agent</h3>
+          <ul class="plain">
+            <li>Sometimes throws flint stones or loops until the action limit.</li>
+            <li>At a corner next to the minotaur it walks forward instead of shooting diagonally.</li>
+            <li>Its own ray bounces off a nearby wall and kills it.</li>
+          </ul>
+          <p class="small-note">Best agent, 77 Pro losses: 27 minotaur, 11 own ray, 39 action limit.</p>
+        </article>
+      </div>
+      <div class="demo-grid">
+        <button class="demo-slot" data-src="assets/progress/demo-hard-wall.html?truth=1" data-title="Hard, game 6: wand inside the wall"><img src="assets/level-hard.png" alt=""><span class="demo-text"><b>Hard, game 6: wand inside the wall</b><span>full map on: the wand cannot be picked up</span><span class="open">▶ Open game viewer</span></span></button>
+        <button class="demo-slot" data-src="assets/progress/demo-oracle-pro-60.html?t=307&amp;truth=1" data-title="Pro, game 60: the oracle lures the minotaur"><img src="assets/level-pro.png" alt=""><span class="demo-text"><b>Pro, game 60: the oracle lures the minotaur</b><span>sees through walls; from decision 307</span><span class="open">▶ Open game viewer</span></span></button>
+      </div>
+    </section>
+
+    <section class="slide" data-title="Next steps">
+      <h2>Next steps</h2>
+      <p class="subtitle">The four levels are close to their ceiling; the agent that reads messages can be tested on more.</p>
+      <dl class="facts big">
+        <div><dt>New maps</dt><dd>Our own layouts the agent has never seen: does an agent trained on four levels play a new map, and how much training does it need?</dd></div>
+        <div><dt>Remaining mistakes</dt><dd>Diagonal shots at corners, flint throwing, bounced rays.</dd></div>
+        <div><dt>Reliable start</dt><dd>1 of 8 LSTM seeds never learns; self-imitation with memory could rescue it.</dd></div>
+      </dl>
+    </section>
+
+  </main>
+  <footer class="bottom-bar"><span class="foot">Iśtok, Jasiński</span><nav aria-label="Slide navigation"><button id="prev" class="nav-arrow" aria-label="Previous slide">←</button><span id="slide-count">01 / 01</span><button id="next" class="nav-arrow" aria-label="Next slide">→</button></nav></footer>
+  <dialog id="viewer-dialog"><header><h2 id="viewer-title"></h2><button id="viewer-close" class="quiet">Close (Esc)</button></header><iframe id="viewer-frame" title="Game viewer"></iframe></dialog>
+  <script src="progress.js?v=2" defer></script>
+</body>
+</html>

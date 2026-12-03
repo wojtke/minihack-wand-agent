@@ -1,0 +1,44 @@
+/* Home page: builds on style.css. */
+body.home{background:#fff}
+.home-main{max-width:1200px;margin:0 auto;padding:96px 5vw 40px;display:flex;flex-direction:column;gap:56px}
+.home-main h2{font-size:26px;margin-bottom:18px}
+.hero{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:4vw;align-items:center;min-height:42vh}
+.hero h1{font-size:clamp(40px,4.4vw,64px);margin-bottom:18px}
+.hero .lead{font-size:clamp(18px,1.6vw,24px);line-height:1.45;color:var(--muted);margin-bottom:18px}
+.hero .authors{font-size:15px;color:var(--muted)}
+.title-art{display:flex;align-items:flex-end;justify-content:center;gap:2vw}
+.title-art .sprite{image-rendering:pixelated;display:block;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.18)}
+.title-art .player,.title-art .minotaur{width:clamp(110px,12vw,220px);height:auto}
+.title-art .minotaur{transform:scaleX(-1)}
+.title-art .wand{width:clamp(52px,5vw,96px);margin-bottom:clamp(26px,3vw,56px);animation:float 2.4s ease-in-out infinite}
+@keyframes float{50%{transform:translateY(-14px) rotate(-8deg)}}
+@media (prefers-reduced-motion:reduce){.title-art .wand{animation:none}}
+
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
+.cards.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+.card{display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);padding:0 0 18px;color:inherit;text-decoration:none;background:#fff;transition:border-color .15s,box-shadow .15s}
+a.card:hover{border-color:var(--accent);box-shadow:0 4px 18px rgba(0,0,0,.08)}
+.card img{display:block;width:100%;height:150px;object-fit:contain;background:#111;image-rendering:pixelated;margin-bottom:6px}
+.card>*:not(img){padding:0 18px}
+.card .step{font-size:13px;color:var(--accent);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.card b{font-size:20px}.card span{font-size:15px;line-height:1.45;color:var(--muted)}
+.card.soon{opacity:.55}
+.card.small{padding:16px 0}.card.small b{font-size:17px}
+
+.results{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:24px}
+.results>div{border-top:4px solid var(--accent);padding-top:12px;display:flex;flex-direction:column;gap:4px}
+.results span{font-size:14px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.results b{font-size:clamp(28px,2.6vw,40px);font-variant-numeric:tabular-nums}
+.results small{font-size:13px;color:var(--muted)}
+.note{font-size:15px;line-height:1.5;color:var(--muted);margin-top:14px;max-width:900px}
+#watch+.note{margin:-6px 0 18px}
+.home-footer{border-top:1px solid var(--line);padding:22px 5vw;font-size:13px;color:var(--muted);text-align:center}
+
+@media (max-width:800px){
+  .hero,.cards,.cards.four,.results{grid-template-columns:1fr}
+  .title-art{justify-content:flex-start}
+}
+
+.hero{grid-template-columns:1fr;min-height:0}
+.hero .lead{max-width:860px}
+@media (max-width:760px){.home .topbar .brand{display:none}}

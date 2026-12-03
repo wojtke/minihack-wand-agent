@@ -10,6 +10,8 @@ does, so a greedy recording is the same game evaluate.py plays for that seed.
 
 on_item: checkpoints trained with one extra input (1 when an object lies under the
 player, DIM + 1 inputs) are detected from the checkpoint and get that input too.
+text: likewise for checkpoints trained with the hashed game message (features.TEXT_DIM
+more inputs, after on_item).
 
 truth (analysis only, never given to the policy): the full map with the true wand and
 minotaur positions, read from NetHack's memory (truth.py), stored like the map as
@@ -31,7 +33,7 @@ import torch
 
 from .agents import PPOAgent, QAgent
 from .env import MACRO_NAMES, AgentEnv, has_wand
-from .features import DIM, MONSTER, OBJECT
+from .features import DIM, MONSTER, OBJECT, layout
 from .native import HORIZONS, KEYS, text
 from .truth import CMAP_ASCII, player_position, read_level
 
@@ -74,11 +76,24 @@ def decide(agent, obs):
 
 def uses_on_item(agent, force=False):
     """True when the agent's network expects the extra "object under the player" input."""
+    return _uses(agent, 'on_item', force)
+
+
+def uses_text(agent, force=False):
+    """True when the agent's network expects the hashed game message."""
+    return _uses(agent, 'text', force)
+
+
+def _uses(agent, name, force):
     model = getattr(agent, 'model', None)  # PPO; DQN networks always take DIM inputs
-    if getattr(agent, 'on_item', False) or (model is not None and model.meta['obs_dim'] == DIM + 1):
+    if model is not None:
+        found = dict(zip(('on_item', 'text'), layout(model.meta['obs_dim'])))[name]
+    else:
+        found = getattr(agent, name, False)
+    if found:
         return True
     if force and (model is not None or isinstance(agent, QAgent)):
-        raise ValueError(f'on_item: this checkpoint takes {DIM} inputs, not {DIM + 1}')
+        raise ValueError(f'{name}: this checkpoint was not trained with that input')
     return force
 
 
@@ -107,12 +122,15 @@ class _OnItem:
         return np.float32((x, y) in self.objects)
 
 
-def _env(level, macro, on_item):
+def _env(level, macro, on_item, text_input=False):
     """AgentEnv with the on_item input; computed here if this AgentEnv cannot."""
+    options = dict(text=True) if text_input else {}
     if not on_item:
-        return AgentEnv(level, macro=macro), None
+        return AgentEnv(level, macro=macro, **options), None
     if 'on_item' in inspect.signature(AgentEnv).parameters:
-        return AgentEnv(level, macro=macro, on_item=True), None
+        return AgentEnv(level, macro=macro, on_item=True, **options), None
+    if text_input:
+        raise ValueError('on_item with text needs an AgentEnv that computes on_item')
     return AgentEnv(level, macro=macro), _OnItem()
 
 
@@ -238,17 +256,19 @@ def _frame(env, obs, on_item):
     hp, maximum = map(int, raw['blstats'][[10, 11]])
     frame = dict(x=x, y=y, t=env.elapsed, hp=hp, hp_max=maximum, msg=text(raw['message']), **events(raw))
     if on_item:
-        frame['on_item'] = bool(obs[-1])  # the extra input the policy saw before this decision
+        frame['on_item'] = bool(obs[DIM])  # the extra input the policy saw before this decision
     return frame
 
 
-def record_game(agent, level, seed, label='', on_item=False):
+def record_game(agent, level, seed, label='', on_item=False, text_input=False):
     """Play one game with native rewards only and return it as a recorded game.
 
-    on_item=True forces the extra input; otherwise it is used when the checkpoint has it.
+    on_item=True / text_input=True force the extra inputs; otherwise each is used when
+    the checkpoint has it.
     """
     on_item = uses_on_item(agent, on_item)
-    env, extra = _env(level, agent.macro, on_item)
+    text_input = uses_text(agent, text_input)
+    env, extra = _env(level, agent.macro, on_item, text_input)
 
     def observe(obs, done=False):
         if extra is None:
@@ -310,7 +330,7 @@ def record_game(agent, level, seed, label='', on_item=False):
         full, extra = truth.to_dict(board['legend'])
         board['legend'].update(extra)
     return dict(label=label, level=level, seed=int(seed), horizon=HORIZONS[level],
-                policy='sample' if getattr(agent, 'sample', False) else 'greedy', on_item=on_item,
+                policy='sample' if getattr(agent, 'sample', False) else 'greedy', on_item=on_item, text=text_input,
                 actions=names, value_heads=value_heads, result=metrics,
                 map=board, truth=full, frames=frames, steps=steps, summary=summarize(frames, steps, names, metrics))
 

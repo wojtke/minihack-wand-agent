@@ -1,4 +1,7 @@
 """Observation-only features shared by every difficulty; no map or level input."""
+import hashlib
+import re
+
 import numpy as np
 from nle import nethack
 from .native import KEYS, text
@@ -7,13 +10,53 @@ MONSTER = nethack.glyph_is_monster(np.arange(nethack.MAX_GLYPH + 1))
 OBJECT = nethack.glyph_is_object(np.arange(nethack.MAX_GLYPH + 1))
 DIM = 463
 ON_ITEM_DIM = DIM + 1  # with on_item=True: one more input, 1 when an object lies under the player
+# with text=True: hashed bag of words of the game message, current and previous observation
+MESSAGE_BUCKETS = 64
+TEXT_DIM = 2 * MESSAGE_BUCKETS
+
+
+def obs_dim(on_item=False, text=False):
+    return DIM + int(on_item) + TEXT_DIM * int(text)
+
+
+def layout(dim):
+    """(on_item, text) of a policy that takes dim inputs; other sizes (CartPole, memory task) have neither."""
+    for on_item in (False, True):
+        for text_input in (False, True):
+            if obs_dim(on_item, text_input) == dim:
+                return on_item, text_input
+    return False, False
+
+
+def message_tokens(message):
+    """Lowercase words of a game message; digits and punctuation are dropped."""
+    return re.findall(r'[a-z]+', message.lower())
+
+
+def token_buckets(token, buckets=MESSAGE_BUCKETS):
+    """Two buckets per word from blake2b (fixed across processes, unlike Python's salted hash()).
+
+    Two buckets make it unlikely that two words look the same to the policy: for the
+    observed vocabulary no two words share both buckets (tests/test_text.py).
+    """
+    digest = hashlib.blake2b(token.encode(), digest_size=8).digest()
+    return (int.from_bytes(digest[:4], 'little') % buckets, int.from_bytes(digest[4:], 'little') % buckets)
+
+
+def encode_message(message, buckets=MESSAGE_BUCKETS):
+    """Hashed bag of words: 1 in both buckets of every word of the message, else 0."""
+    out = np.zeros(buckets, np.float32)
+    for token in message_tokens(message):
+        out[list(token_buckets(token, buckets))] = 1.
+    return out
 
 
 class PublicMemory:
     """Generic visible entity/terrain memory; no action choice or path search."""
-    def __init__(self, on_item=False):
-        self.on_item = on_item
-        self.dim = ON_ITEM_DIM if on_item else DIM
+    def __init__(self, on_item=False, text=False):
+        self.on_item, self.text = on_item, text
+        self.dim = obs_dim(on_item, text)
+        self.previous_message = np.zeros(MESSAGE_BUCKETS, np.float32)  # no message before the game
         self.visits = np.zeros((21, 79), dtype=np.int32)
         self.objects = set()
         self.exits = set()
@@ -78,5 +121,10 @@ class PublicMemory:
                                   relative(self.exits,2),old_mode])
         if self.on_item:
             encoded = np.append(encoded, np.float32((x, y) in self.objects))
+        if self.text:
+            # A message shows for one observation only; the previous one is kept as a short memory.
+            current = encode_message(text(raw['message']))
+            encoded = np.concatenate([encoded, current, self.previous_message])
+            self.previous_message = current
         assert encoded.shape == (self.dim,) and np.isfinite(encoded).all()
         return encoded
