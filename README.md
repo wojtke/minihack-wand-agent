@@ -40,6 +40,21 @@ python -m wand_agent.train --steps 6000 --out runs/smoke  # installation/learnin
 python -m wand_agent.train --out runs/dqn               # fresh policy, 1M actions
 python -m wand_agent.evaluate --model runs/dqn/latest.npz --games 100 --out runs/dqn-eval.json
 python -m wand_agent.evaluate --games 100 --out runs/included-eval.json
+python -m wand_agent.evaluate --model random --games 1000 --out runs/random-eval.json  # baseline
+```
+
+`evaluate` and `play` accept a checkpoint path or `random` and use the shared interface in `wand_agent/agents.py`. `wand_agent/vector.py` steps several games in parallel processes for on-policy training.
+
+**PPO** ([wand_agent/ppo.py](experiments/wand_agent/ppo.py), settings in [configs/ppo.json](experiments/configs/ppo.json)) trains one actor-critic on 7 parallel games (one Easy, two of each other level; Easy is a fixed 3-input solution) with clipped updates and GAE. A run writes `config.json`, `episodes.jsonl`, `metrics.jsonl` (entropy, approx. KL, clip fraction, explained variance, losses per update), `summary.json` and checkpoints. `configs/ppo-cartpole.json` checks the learning code on CartPole-v1, where a correct PPO reaches a mean return near 500. `--lstm N` adds memory (an LSTM between the shared trunk and both heads); `configs/ppo-memory.json` is a remember-the-cue task that a policy without memory can only guess (50%) and a working LSTM solves. `--rnd` adds a curiosity bonus (Random Network Distillation): a second critic head learns the bonus, which is logged per update but never used in evaluation. Training-only rewards: `--wand-bonus` (picking up a wand), `--death-penalty`, `--align-bonus` (potential for holding a wand in line with a monster). `--macro` replaces the inputs `z` and `f` by eight "zap in direction d" actions played inside the wrapper (evaluation and play detect such checkpoints by their 17 outputs). `--sil` adds self-imitation of won games; `--init-from` starts from another PPO checkpoint.
+
+```sh
+python -m wand_agent.ppo --config configs/ppo-cartpole.json --out runs/ppo-cartpole  # ~20 s
+python -m wand_agent.ppo --out runs/ppo                                             # all levels, 10M actions
+python -m wand_agent.ppo --levels Easy --envs-per-level 8 --out runs/ppo-easy       # one level
+python -m wand_agent.ppo --lstm 128 --out runs/ppo-lstm                             # with memory
+python -m wand_agent.ppo --rnd --out runs/ppo-rnd                                   # with curiosity bonus
+python -m wand_agent.ppo --config configs/ppo-memory.json --lstm 32 --out runs/memory  # memory check, ~40 s
+python -m wand_agent.evaluate --model runs/ppo/latest.npz --games 100 --out runs/ppo-eval.json  # add --sample to draw actions
 ```
 
 The baseline is **Double DQN**, a **128 × 128 MLP**, uniform replay and equal action budgets across all four levels. [configs/dqn.json](experiments/configs/dqn.json) holds the settings; use `--config`, `--seed 7` or `--no-bonus` for comparisons. Add method implementations to the existing `wand_agent/` package when needed, with their settings in `configs/`; separate output directories keep runs independent.
@@ -47,6 +62,36 @@ The baseline is **Double DQN**, a **128 × 128 MLP**, uniform replay and equal a
 The policy sees **463 features** from public observations: a local crop, visible monsters, remembered objects/exits, inventory, health, elapsed actions, prompts and previous inputs. This interface-specific encoder has limited memory. It receives no difficulty label, hidden state, route or action mask. Actions are the 11 native inputs `kljhunby,zf`. Success, death and the native horizon end bootstrapping. The only extra reward is **+0.01 per newly visited observed position**, capped at +2 per episode; initial and terminal positions earn no bonus. Evaluation is greedy and uses only native rewards.
 
 Use a separate run directory per method/config/seed and retain the git revision used. Each run saves resolved `config.json`, completed `episodes.jsonl` (seeds, native returns and bonuses), `summary.json` and weights every 50,000 actions/on exit. Progress is printed to stdout; redirect it if you need a console log. Outputs are gitignored and existing run directories are refused. **Weights-only checkpoints cannot resume optimizer/replay state.** Replay uses about 400 MB, plus PyTorch/environments. Training seeds are below 100,000,000; evaluation defaults to 100,000,000 onward. Keep validation and final-test ranges separate and compare multiple training seeds. These are fixed terrains: different seeds do not establish transfer to new maps.
+
+## Watch games and training runs
+
+Three commands write self-contained HTML pages in the style of the website (no server, no network; open the file in a browser). The pages are in Polish by default; add `--lang en` (also to `solvability`) for English. Run from `experiments/`:
+
+```sh
+python -m wand_agent.replay --model runs/ppo/latest.npz --level Pro --seed 100000003 --out runs/viz/pro.html
+python -m wand_agent.replay --model runs/ppo/step-*.npz runs/ppo/latest.npz --level Hard --seed 100000006 --out runs/viz/hard-steps.html
+python -m wand_agent.inspect_games --model runs/ppo/latest.npz --level Pro --games 100 --out runs/viz/pro-games.html
+python -m wand_agent.training_report runs/ppo-s1 runs/ppo-s2 runs/ppo-s3 --out runs/viz/train.html
+```
+
+- **`replay`** plays one game and shows it step by step: the map in MiniHack tiles (or ASCII) with the recent path or a visit heatmap, the chosen action and the full action distribution, critic values (both heads with `--rnd`), policy entropy, game messages and marks for "wand seen", "wand picked up", "minotaur seen" and "zap while holding the wand". Several `--model` paths play the same seed and the page switches between them, e.g. checkpoints from one run. Greedy games are the games `evaluate` plays for that seed. With `--sample`, the generator is seeded by the game seed, so a sampled game is repeatable on its own but differs from `evaluate --sample`, which shares one generator across a level. `--json` also saves the recorded game. DQN checkpoints show Q-values; `random` works too.
+- **`inspect_games`** plays `--games` evaluation seeds in `--workers` processes (default 2) and reports the event funnel, how games ended, the stage where each lost game stopped, and a coverage map over all games: share of games that visited each square, where the wand was first seen and where games ended. A few lost games from different stages (`--examples`) are embedded with the step-by-step viewer; the table gives a `replay` command for the others. The coverage map is most useful on Hard and Pro, whose layout is fixed.
+- **`on_item`**: a PPO checkpoint trained with the extra "object under the player" input (464 inputs) is recognised from the checkpoint, and `replay` and `inspect_games` feed it that input; `--on-item` forces it. The viewer then also shows when that input was 1.
+- **`training_report`** reads `episodes.jsonl` and `metrics.jsonl`. It plots win rate and ending (win, death, action limit) over the last `--window` training games per level, mean game length, and PPO statistics (entropy, explained variance, KL, clip fraction, value loss, RND bonus, SIL). Runs whose names differ only in a final `-sN` are grouped as seeds (mean and min–max range). The table shows the configuration settings that differ between runs, the step at which each level first reached a threshold, and evaluation wins from a sibling `<run>-eval.json`. Training games use the sampled policy and training seeds, so these rates are not evaluation results.
+- **Full map** (`pełna mapa` in the viewer): `replay` and `inspect_games` also record the true level state, read from NetHack's memory by [truth.py](experiments/wand_agent/truth.py) (analysis only; the policy never gets it and the game is unchanged). The toggle draws the whole map, dims squares the agent has not seen, and circles the true wand and minotaur positions.
+
+## Which games can be won
+
+Some evaluation seeds cannot be won. On **Hard** the wand area of the task (`fillrect (1,1)-(5,5)`) includes the room's bottom wall, so in about 1 game in 6 the wand lies in the wall and cannot be picked up; the awake minotaur then blocks the only corridor. On **Pro** the wand can lie behind the minotaur in the maze. The task is left unchanged so results stay comparable; [solvability.py](experiments/wand_agent/solvability.py) only classifies seeds:
+
+```sh
+python -m wand_agent.solvability --levels Hard Pro --games 200 --out runs/eval/wygrywalnosc.json \
+    --eval runs/training/*/*/eval*.json --html runs/viz/wygrywalnosc/index.html
+python -m wand_agent.inspect_games --model runs/ppo/latest.npz --level Pro --solvability runs/eval/wygrywalnosc.json --out runs/viz/pro-games.html
+python -m wand_agent.replay --model oracle:risky=0,jitter=0.15,detours=1,seed=381 --level Pro --seed 100000002 --out runs/viz/pro-oracle.html
+```
+
+For each seed it reads the starting position (wand in a wall? does the minotaur's square cut every path to the wand?) and lets an **oracle** ([docs/oracle.md](docs/oracle.md)), a scripted player that knows the true positions and is not part of the comparison of RL agents, try up to `--attempts` variants (zap rules, random timing, detours that lure the minotaur away). A seed is **winnable** when the oracle or any agent in `--eval` won it (a proof); otherwise it is *unwinnable: wand in wall* or *likely unwinnable* (evidence, not proof). With `--eval` every run also gets its win rate on winnable seeds. `--solvability` adds a "winnable?" column and a "wins among winnable" tile to `inspect_games`. [recovery.py](experiments/wand_agent/recovery.py) replays each lost evaluation game of a checkpoint up to the first screen showing the minotaur and lets the oracle try to win from that exact state.
 
 ## Included checkpoint
 
