@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from eval_maps import CONFIGS, SEED0  # noqa: E402
 from wand_agent.agents import load_agent  # noqa: E402
-from wand_agent.maps import FAMILIES  # noqa: E402
+from wand_agent.maps import generate  # noqa: E402
 from wand_agent.replay import BODY, SCRIPT  # noqa: E402
 from wand_agent.trajectory import record_game  # noqa: E402
 from wand_agent.viz_html import attach_tiles, page, write  # noqa: E402
@@ -27,7 +27,7 @@ def play(job):
     torch.set_num_threads(1)
     model, family, knobs, seed = job
     agent = load_agent(model, seed=seed)
-    game = record_game(agent, FAMILIES[family](seed, **knobs), seed,
+    game = record_game(agent, generate(family, seed, **knobs), seed,
                        label=f'mapa {seed - SEED0} · {Path(model).parent.name}')
     game['model'] = model
     return job, game

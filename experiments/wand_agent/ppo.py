@@ -327,24 +327,50 @@ class SelfImitation:
     def sample_games(self, batch, rng):
         """Whole won games for a model with memory, padded to the longest one.
 
-        Each level gets an equal share of about batch steps: random games of that
-        level are drawn until its share is filled (at least one game). Returns
-        obs [T, B, D], actions [T, B], returns [T, B] and mask [T, B] (False on padding).
+        Random games of each level are drawn until that level has about batch/levels
+        steps (at least one game). A game is never cut, so a level of long games (Pro)
+        would get more steps than a level of short ones (Easy); the weights undo this:
+        every level gets the same total weight, spread evenly over its steps, and all
+        weights sum to 1. Returns obs [T, B, D], actions [T, B], returns [T, B],
+        mask [T, B] (False on padding) and weights [T, B] (0 on padding).
         """
+        return pad_games(self.draw_games(batch, rng))
+
+    def draw_games(self, batch, rng):
+        """(obs, actions, returns, step weight) of the games sample_games pads."""
         games = []
         for buffer, share in zip(self.levels.values(), np.array_split(np.arange(batch), len(self.levels))):
-            stored, taken = buffer['games'], 0
+            stored, taken, drawn = buffer['games'], 0, []
             while taken < max(1, len(share)):
                 game = stored[int(rng.integers(len(stored)))]
-                games.append(game)
+                drawn.append(game)
                 taken += len(game[0])
-        steps, width = max(len(g[0]) for g in games), len(games)
-        obs = np.zeros((steps, width, games[0][0].shape[1]), np.float32)
-        actions, returns = np.zeros((steps, width), np.int64), np.zeros((steps, width), np.float32)
-        mask = np.zeros((steps, width), bool)
-        for i, (o, a, r) in enumerate(games):
-            obs[:len(o), i], actions[:len(o), i], returns[:len(o), i], mask[:len(o), i] = o, a, r, True
-        return tuple(torch.from_numpy(x) for x in (obs, actions, returns, mask))
+            games += [(*game, 1.0 / (len(self.levels) * taken)) for game in drawn]
+        return games
+
+
+def pad_games(games):
+    """Games (obs, actions, returns, step weight) padded to the longest: see SelfImitation.sample_games."""
+    steps, width = max(len(g[0]) for g in games), len(games)
+    obs = np.zeros((steps, width, games[0][0].shape[1]), np.float32)
+    actions, returns = np.zeros((steps, width), np.int64), np.zeros((steps, width), np.float32)
+    mask, weights = np.zeros((steps, width), bool), np.zeros((steps, width), np.float32)
+    for i, (o, a, r, w) in enumerate(games):
+        n = len(o)
+        obs[:n, i], actions[:n, i], returns[:n, i], mask[:n, i], weights[:n, i] = o, a, r, True, w
+    return tuple(torch.from_numpy(x) for x in (obs, actions, returns, mask, weights))
+
+
+def length_groups(games):
+    """Games sorted by length and split so that no group pads a game to more than twice
+    its length: short Easy games are not run through hundreds of padding steps of Pro."""
+    groups = []
+    for game in sorted(games, key=lambda g: len(g[0])):
+        if groups and len(game[0]) <= 2 * len(groups[-1][0][0]):
+            groups[-1].append(game)
+        else:
+            groups.append([game])
+    return groups
 
 
 def sil_update(model, optimizer, sil, c, rng):
@@ -353,17 +379,20 @@ def sil_update(model, optimizer, sil, c, rng):
         return {}
     for _ in range(c['sil_updates']):
         if model.recurrent:
-            obs, actions, returns, mask = sil.sample_games(c['sil_batch'], rng)
-            logits, values, _ = model.sequence(obs, model.initial_state(obs.shape[1]))
-            logits, values = logits[mask], values[mask]
-            actions, returns = actions[mask], returns[mask]
+            parts = []
+            for group in length_groups(sil.draw_games(c['sil_batch'], rng)):
+                obs, actions, returns, mask, weights = pad_games(group)
+                logits, values, _ = model.sequence(obs, model.initial_state(obs.shape[1]))
+                parts.append((logits[mask], values[mask], actions[mask], returns[mask], weights[mask]))
+            logits, values, actions, returns, weights = (torch.cat(x) for x in zip(*parts))
         else:
             obs, actions, returns = sil.sample(c['sil_batch'], rng)
             logits, values = model(obs)
+            weights = torch.full((len(actions),), 1.0 / len(actions))   # equal steps per level already
         gap = (returns - values[:, 0]).clamp_min(0)
         logp = Categorical(logits=logits).log_prob(actions)
-        policy_loss = -(logp * gap.detach()).mean()
-        value_loss = 0.5 * (gap ** 2).mean()
+        policy_loss = -(weights * logp * gap.detach()).sum()
+        value_loss = 0.5 * (weights * gap ** 2).sum()
         loss = c['sil_coef'] * (policy_loss + c['sil_value_coef'] * value_loss)
         optimizer.zero_grad()
         loss.backward()
@@ -378,7 +407,7 @@ def sil_update(model, optimizer, sil, c, rng):
 
 def make_envs(c):
     if c['env'] == 'wod':
-        return VectorEnv(c['games'], seed=c['seed'], visit_bonus=c['visit_bonus'], bonus_cap=c['bonus_cap'],
+        return VectorEnv(c['games'], seed=c.get('env_seed', c['seed']), visit_bonus=c['visit_bonus'], bonus_cap=c['bonus_cap'],
                          wand_bonus=c['wand_bonus'], death_penalty=c['death_penalty'],
                          align_bonus=c['align_bonus'], gamma=c['gamma'], macro=c['macro'],
                          on_item=c['on_item'], text=c['text'], frozen_penalty=c['frozen_penalty'],
@@ -524,6 +553,10 @@ def main():
             c[key] = value
     if a.init_from:
         c['init_from'] = dict(path=str(a.init_from), sha256=hashlib.sha256(a.init_from.read_bytes()).hexdigest())
+        # A resumed run with the same seed would replay the same game seeds as the run it resumes;
+        # games of a resumed run draw from a seed derived from the checkpoint instead.
+        c.setdefault('env_seed', int(np.random.SeedSequence([c['seed'], int(c['init_from']['sha256'][:8], 16)])
+                                     .generate_state(1)[0] % 2**31))
     try:
         check_config(c)
     except ValueError as error:

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wand_agent.agents import load_agent  # noqa: E402
 from wand_agent.env import AgentEnv, has_wand  # noqa: E402
 from wand_agent.evaluate import wilson  # noqa: E402
-from wand_agent.maps import FAMILIES  # noqa: E402
+from wand_agent.maps import generate  # noqa: E402
 from wand_agent.native import text  # noqa: E402
 
 CONFIGS = [   # every map leaves the player about 3-4 spare turns (maps.RACE); horde more
@@ -35,7 +35,7 @@ def run(job):
     agent = load_agent(model, seed=SEED0)
     rows = []
     for seed in range(SEED0, SEED0 + maps):
-        spec = FAMILIES[family](seed, **knobs)
+        spec = generate(family, seed, **knobs)
         env = AgentEnv(spec, macro=agent.macro, on_item=agent.on_item, text=getattr(agent, 'text', False))
         try:
             agent.reset()

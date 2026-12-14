@@ -9,10 +9,11 @@ import numpy as np
 import torch
 
 from wand_agent.agents import PPOAgent, load_agent
-from wand_agent.features import DIM
+from wand_agent.env import AgentEnv
+from wand_agent.features import DIM, PublicMemory
 from wand_agent.native import KEYS
 from wand_agent.ppo import (ActorCritic, SelfImitation, check_config, compute_gae, entropy_coef, level_mix, load_model,
-                            ppo_update, save_model, sil_update)
+                            length_groups, pad_games, ppo_update, save_model, sil_update)
 from wand_agent.rnd import RND, RunningMeanStd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +89,22 @@ class ModelTests(unittest.TestCase):
                 samples = [load_agent(path, seed=3, sample=True).act(obs) for _ in range(2)]
                 self.assertEqual(samples[0], samples[1])
 
+    def test_water_is_an_obstacle(self):
+        env = AgentEnv('River')
+        try:
+            env.reset(100_000_000)
+            raw = dict(env.raw)
+        finally:
+            env.close()
+        ys, xs = np.where(raw['chars'] == ord('}'))
+        x, y = xs[len(xs) // 2] - 1, ys[len(ys) // 2]   # the west bank, half way down the river
+        raw['blstats'] = raw['blstats'].copy()
+        raw['blstats'][:2] = x, y
+        window = raw['chars'][y - 4:y + 5, x - 4:x + 5]
+        obstacles = PublicMemory(text=True).encode(raw)[:81].reshape(9, 9)   # first channel: obstacles
+        np.testing.assert_array_equal(obstacles, np.isin(window, [32, 45, 124, 125]))
+        self.assertGreater((window == ord('}')).sum(), 0)
+
     def test_update_favours_actions_with_positive_advantage(self):
         torch.manual_seed(0)
         model = ActorCritic(4, 3, hidden=(16,))
@@ -151,7 +168,7 @@ class SelfImitationTests(unittest.TestCase):
         obs = torch.arange(6.0).view(2, 3)
         sil.record(obs, [1, 2], [0.0, 1.0], [False, True], [None, dict(level='Easy', success=True)])
         sil.record(obs, [0, 2], [1.0, 1.0], [True, True], [dict(level='Hard', success=True)] * 2)
-        obs_, actions, returns, mask = sil.sample_games(40, np.random.default_rng(0))
+        obs_, actions, returns, mask, weights = sil.sample_games(40, np.random.default_rng(0))
         self.assertEqual(obs_.shape[0], 2)
         for column in range(mask.shape[1]):
             length = int(mask[:, column].sum())
@@ -161,6 +178,22 @@ class SelfImitationTests(unittest.TestCase):
                 np.testing.assert_allclose(returns[:, column], [1.0, 1.0])
                 np.testing.assert_allclose(obs_[1, column], [0.0, 1.0, 2.0])
         self.assertEqual(set(int(mask[:, i].sum()) for i in range(mask.shape[1])), {1, 2})
+        self.assertTrue((weights[~mask] == 0).all())
+
+    def test_levels_weigh_the_same_whatever_the_game_length(self):
+        sil = SelfImitation(num_envs=1, gamma=1.0, capacity=1000)
+        for level, length in (('Easy', 2), ('Pro', 30)):
+            for t in range(length):
+                done = t == length - 1
+                sil.record(torch.zeros(1, 3), [0], [float(done)], [done], [dict(level=level, success=True) if done else None])
+        games = sil.draw_games(20, np.random.default_rng(0))
+        _, _, _, mask, weights = pad_games(games)
+        lengths = mask.sum(0)
+        easy, pro = weights[:, lengths == 2].sum(), weights[:, lengths == 30].sum()
+        self.assertAlmostEqual(float(easy), 0.5, places=5)
+        self.assertAlmostEqual(float(pro), 0.5, places=5)
+        groups = length_groups(games)
+        self.assertEqual(sorted(len(g[0][0]) for g in groups), [2, 30])   # Easy is not padded to 30 steps
 
     def test_update_with_memory_raises_probability_of_the_won_game(self):
         torch.manual_seed(0)

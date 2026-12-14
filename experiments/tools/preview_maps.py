@@ -15,7 +15,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wand_agent import truth  # noqa: E402
 from wand_agent.features import MONSTER  # noqa: E402
-from wand_agent.maps import FAMILIES, distances  # noqa: E402
+from wand_agent.maps import generate, distances  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_maps import CONFIGS  # noqa: E402
 
@@ -42,7 +42,7 @@ def render(glyphs, box, scale=2):
 
 
 def snapshot(family, knobs, seed):
-    spec = FAMILIES[family](seed, **knobs)
+    spec = generate(family, seed, **knobs)
     from wand_agent.maps import make_env
     env = make_env(spec)
     try:
@@ -73,7 +73,7 @@ def main():
     sections = []
     for family, knobs in ROWS:
         cards = []
-        for seed in range(args.seeds):
+        for seed in range(100_000_000, 100_000_000 + args.seeds):   # evaluation seeds, never trained on
             full, view, s = snapshot(family, knobs, seed)
             cards.append(f'''<figure><img src="data:image/png;base64,{full}"><img class="view" src="data:image/png;base64,{view}">
 <figcaption>seed {seed} · {s["size"]} · start→różdżka {s["start_wand"]} · start→schody {s["start_stairs"]} ·

@@ -1,5 +1,9 @@
 # Noc 13/14.12: LSTM na 14 poziomach (Easy–Pro + nowe mapy)
 
+> **Wyniki tej nocy są nieaktualne.** Powstały przed poprawkami z przeglądu (Ring z 3 układami terenu,
+> woda kodowana jak podłoga, SIL przeważający Pro). Agenty na mapach trenujemy od nowa; ten opis zostaje
+> jako zapis, co zrobiono i co poprawiono.
+
 ## Co uruchomiono
 Wszystkie runy: LSTM 128, wejście tekstowe, adaptacyjny mix 14 poziomów (min. udział 0,03), RND, kształtowanie „kd”
 (`kill_bonus 0.5`, `frozen_penalty 0.01`, `drop_penalty 0.05`), 30 mln kroków w planie, konfiguracja
@@ -14,9 +18,13 @@ Wszystkie runy: LSTM 128, wejście tekstowe, adaptacyjny mix 14 poziomów (min. 
 
 ## Zmiany w kodzie
 - **SIL dla LSTM** (`wand_agent/ppo.py`): bufor przechowuje całe wygrane gry; przy aktualizacji losowane są
-  całe gry (równy udział poziomów), dopełniane do najdłuższej, przepuszczane przez LSTM od pustej pamięci,
+  całe gry (w nocnych runach: tyle gier z poziomu, aż przekroczy swój udział kroków — przez to Pro miało
+  ok. 28% straty SIL zamiast ~7%, poprawione po nocy, patrz niżej), dopełniane do najdłuższej, przepuszczane przez LSTM od pustej pamięci,
   a strata liczona tylko na prawdziwych krokach (maska). Testy: `SelfImitationTests` (2 nowe).
 - **Kd w konfiguracjach map**: wcześniejsze `ppo-text-maps.json` i `ppo-text-lstm-maps.json` nie miały kar kd.
+  Pełne kształtowanie nagrody w runach (tak samo w starych LSTM-kd): `wand_bonus 0.5`, `death_penalty 1.0`,
+  `visit_bonus 0.01` (limit 4.0), `kill_bonus 0.5`, `frozen_penalty 0.01`, `drop_penalty 0.05`.
+  Runy SIL szły z `sil: true` i `steps: 30000000` podanymi przy starcie; dokładne parametry są w `config.json` runu.
 - **Błąd generatora map** (`wand_agent/maps.py`): dla rzadkiego seeda areny `place_by_race` nie miał żadnego
   pola na różdżkę i wyjątek kończył cały trening. Teraz arena losuje mapę ponownie, a `map_for` w razie
   porażki przechodzi na seed pochodny (każdy seed gry nadal daje jedną stałą mapę). Sprawdzone na 9000 seedach.
@@ -59,16 +67,56 @@ s1 — 0 (5 mln), 24 (10,5 mln), 48% na końcu (14,5 mln).
 Seed 4 to nieudany run (stąd wcześniej „7 seedów”). Udane stare agenty mają 55–62% Pro, ale na nowych
 mapach prawie zawsze poniżej 5% (Arena, River, Peek), najwyżej 35% na Horde. Nauczyły się układu
 Easy–Pro na pamięć, nie ogólnej umiejętności. Nowy model (s2, 26 mln) ma to samo Pro (58,5%) i 88–100%
-na nowych mapach — **nowe mapy dają uogólnienie bez straty na Pro**.
+na nowych mapach. Ta ewaluacja jest uczciwa (to samo wejście bez ID poziomu, ten sam horyzont, to samo
+kryterium wygranej, te same seedy): **stary agent nie przenosi się na nowe rodziny map**.
 
 ## Wnioski
 1. **SIL jest kluczowy dla LSTM na 14 poziomach.** Bez SIL agent nie uczy się nawet Easy: idzie prosto na
-   minotaura bez różdżki. Przy 14 poziomach rzadkie wygrane na początku giną w szumie; SIL je powtarza.
-2. **Nowe mapy nie pogorszyły Pro**: seed 2 po 26 mln ma 58,5% Pro (117/200), tyle samo co stary LSTM-kd
-   trenowany 30 mln wyłącznie na Easy–Pro (58%), a do tego 88–100% na wszystkich 10 nowych mapach
-   (Peek4/Peek6: 94%/89%, wcześniej MLP 5–8%). Seed 1 przy 14,5 mln: 48% Pro — szybciej niż s2 przy tej samej liczbie kroków.
+   minotaura bez różdżki (Easy: 9 wygranych na 176 tys. gier w treningu). Wyjaśnienie, że rzadkie wygrane
+   giną w szumie 14 poziomów, to hipoteza — stary LSTM-kd bez SIL na 4 poziomach uczył się Easy w 7/8 seedów.
+2. **Model z 14 poziomów + SIL nie stracił widocznie na Pro**: seed 2 po 26 mln ma 58,5% Pro (117/200,
+   95% przedział Wilsona ok. 52–65%), stary LSTM-kd średnio 58,3%, przy 88–100% na wszystkich 10 nowych mapach
+   (Peek4/Peek6: 94%/89%, wcześniej MLP 5–8%). Seed 1 przy 14,5 mln: 48% Pro.
    Hard stoi na 169/200 we wszystkich modelach (sufit przez błąd różdżki w ścianie).
-3. Duża wariancja między seedami (wiadomo już z wcześniejszych etapów); 2 seedy to za mało na mocne wnioski.
+3. **Czego te wyniki nie pokazują** (przegląd metodyki po nocy):
+   - Efektu samych map na Pro nie da się oddzielić od SIL: brakuje kontroli „Easy–Pro + SIL”. Możliwe, że
+     SIL na 4 poziomach dałby wyższe Pro i wtedy mapy kosztowałyby Pro.
+   - SIL w nocnych runach przeważał Pro ok. 4× (patrz wyżej), a nowy model miał ok. 6 mln kroków na Pro
+     wobec ok. 19 mln u starego; wznowienia zerowały optymalizator, bufor SIL i normalizację RND.
+   - Pro zmierzone dla jednego modelu; 2 seedy to za mało.
+   - „Uogólnienie” to nowe seedy znanych rodzin map, nie nowe rodziny. Ring miał tylko 3 układy terenu:
+     188/200 testowych map Ring i 114/200 Ring3 agent widział w treningu identycznie (wyniki na widzianych i
+     niewidzianych są takie same, więc bez śladu zapamiętywania, ale Ring/Ring3 to ewaluacja in-distribution).
+   - Woda (`}`) w wejściu wyglądała jak podłoga (kanał przeszkód obejmował tylko spację, `|` i `-`), więc
+     rzekę agent poznawał tylko z komunikatu „You try to crawl out of the water”. Dotyczy obu modeli;
+     może częściowo tłumaczyć 0% starego modelu na River.
+   - Te same 200 seedów testowych służyły też do ewaluacji checkpointów w trakcie (decyzje o zatrzymaniu).
+
+## Poprawki po przeglądzie (do następnych runów)
+- **Ring**: każde jezioro ma własną szerokość, wysokość i położenie; 126 układów terenu Ring zamiast 3.
+  Test `test_training_and_evaluation_maps_differ` pilnuje, że mapy testowe prawie nie występują w treningu
+  i że każda rodzina ma co najmniej 50 układów. Uwaga: zmienia wszystkie mapy Ring/Ring3, więc stare
+  wyniki na Ring/Ring3 nie odtworzą się na nowym kodzie.
+- **SIL z LSTM**: każdy poziom ma tę samą łączną wagę w stracie niezależnie od długości gier; gry są
+  grupowane po długości (żadna nie jest dopełniana do więcej niż 2× swojej długości), co ogranicza
+  ok. 87% dopełnienia i spowolnienie (nie mierzone jeszcze na długim runie).
+- **Woda**: `}` jest teraz zawsze w kanale przeszkód (`features.py`), tak jak ściana. Rozmiar wejścia bez
+  zmian; na Easy–Pro wody nie ma, więc stare modele grają tam tak samo. Modele z map trenujemy od nowa.
+- **Wznowienie** z `--init-from` losuje gry z seeda pochodnego od checkpointu, a nie powtarza seedów
+  przerwanego runu.
+- Narzędzia (`eval_maps.py`, `replay_maps.py`, `preview_maps.py`) używają tego samego zapasowego seeda co
+  trening; podgląd map pokazuje seedy testowe.
+- Nowa konfiguracja na kolejne runy: `configs/ppo-text-lstm-maps-sil.json` (SIL, 30 mln).
+
+## Co jeszcze potrzebne, żeby wniosek „mapy bez straty na Pro” był uprawniony
+- kontrola Easy–Pro + SIL przy tej samej konfiguracji (≥2 seedy),
+- 14 poziomów + SIL przy ≥3 seedach bez wznowień, na poprawionym kodzie,
+- porównanie przy równej liczbie kroków (lub kroków na Pro),
+- test na rodzinie lub ustawieniu map wyłączonym z treningu (np. Ring z 2 jeziorami, River z 2 mostami).
+
+## Podejrzenia niesprawdzone
+- 5 map Peek6 i 1 Peek4 nie wygrał żaden model ani wyrocznia: minotaur prawdopodobnie utyka w bocznym pokoju
+  i gra kończy się limitem kroków; mapa raczej rozwiązywalna, ale nie potwierdzono.
 
 ## Wizualizacje
 - Krzywe uczenia: `experiments/runs/viz/agregaty/krzywe-nowe-mapy.html`
@@ -79,7 +127,6 @@ na nowych mapach — **nowe mapy dają uogólnienie bez straty na Pro**.
 ## Problemy nocy
 - Awaria generatora map przerwała oba runy z SIL; wznowienie z checkpointu zachowuje tylko wagi
   (optymalizator, bufor SIL i normalizacja RND od zera), learning rate dalej wg harmonogramu 30 mln.
-- SIL z LSTM spowalnia trening, gdy w buforze są długie wygrane Pro (~770 kroków/s zamiast ~1600), bo każda
-  aktualizacja przepuszcza całe gry przez LSTM krok po kroku. Do poprawy: grupowanie gier po długości
-  albo krótsze okna z zapamiętanym stanem.
+- SIL z LSTM spowalniał trening, gdy w buforze były długie wygrane Pro (~770 kroków/s zamiast ~1600), bo każda
+  aktualizacja przepuszczała całe gry przez LSTM, dopełniane do najdłuższej (poprawione: grupowanie po długości).
 - Mój watcher (zsh, błąd globu) nie zatrzymał kontroli bez SIL po 10 mln, więc doszła do 30 mln.

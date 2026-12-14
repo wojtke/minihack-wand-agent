@@ -91,7 +91,7 @@ class PublicMemory:
         self.objects = {(xx, yy) for xx, yy in self.objects
                         if objects[yy, xx] or (xx == x and yy == y) or chars[yy, xx] == 32}
         self.visits[y, x] += 1
-        solid = np.isin(chars, [32, 124, 45])
+        solid = np.isin(chars, [32, 124, 45, 125])   # unknown stone, walls and water (}) block the way
         channels = np.stack([solid, chars != 32, monsters, objects,
                              np.minimum(self.visits, 8)/8.]).astype(np.float32)
         padded = np.zeros((5, 29, 87), dtype=np.float32)

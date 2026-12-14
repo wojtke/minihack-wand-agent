@@ -235,15 +235,23 @@ def ring(seed, loops=1, corridor=2, block=WATER, race=RACE, monster='minotaur', 
     the wand is placed so that the race for it is close to `race`.
     """
     rng = np.random.default_rng(seed)
-    block_w, block_h = int(rng.integers(4, 7)), int(rng.integers(3, 6))
+    # Every lake has its own size and height above the floor, so maps differ in layout and
+    # not only in where things stand (with one shared size there were 3 layouts of Ring).
+    widths, heights = rng.integers(4, 7, size=loops), rng.integers(3, 6, size=loops)
     # At least 20 squares wide: on a shorter map the minotaur is too close for any head start.
-    block_w = max(block_w, (20 - 2 - corridor) // loops - corridor)
-    width = 2 + corridor + loops * (block_w + corridor)
-    height = 2 + 2 * corridor + block_h
+    while widths.sum() + loops * corridor < 20 - 2 - corridor:
+        widths[rng.integers(loops)] += 1
+    for _ in range(int(rng.integers(0, 7))):   # up to 6 more columns, also for one lake
+        widths[rng.integers(loops)] += 1
+    band = int(heights.max()) + int(rng.integers(0, 3))   # rows between the top and bottom corridors
+    width = 2 + corridor + int(widths.sum()) + loops * corridor
+    height = 2 + 2 * corridor + band
     grid = empty(width, height)
-    for i in range(loops):
-        x0 = 1 + corridor + i * (block_w + corridor)
-        grid[1 + corridor:1 + corridor + block_h, x0:x0 + block_w] = block
+    x0 = 1 + corridor
+    for w, h in zip(widths, heights):
+        y0 = 1 + corridor + int(rng.integers(0, band - h + 1))
+        grid[y0:y0 + h, x0:x0 + w] = block
+        x0 += int(w) + corridor
     start = (1, int(rng.integers(1, height - 1)))
     stairs = (width - 2, int(rng.integers(1, height - 1)))
     mon = pick(rng, [c for c in floor_cells(grid, (width - 1 - corridor - 2, 1, width - 2, height - 2))
@@ -430,8 +438,9 @@ def open_oracle_class():
 
 # --- named map levels for training and evaluation -----------------------------------------
 
-# Level name -> (family, knobs). Every game draws a new map from its seed: training seeds
-# (< 100,000,000) and evaluation seeds (>= 100,000,000) never share a map.
+# Level name -> (family, knobs). Every game draws a new map from its seed. Training seeds
+# (< 100,000,000) and evaluation seeds (>= 100,000,000) are different, but a family with few
+# layouts can still give the same map to both (tests/test_maps.py checks how often).
 MAP_LEVELS = {
     'Arena': ('arena', dict(pillars=0.05)),
     'ArenaPillars': ('arena', dict(pillars=0.15)),
@@ -451,9 +460,15 @@ def map_for(level, seed):
     """The map of a level for a game seed. A seed for which the generator finds no valid map
     (rare) falls back to derived seeds, so every game seed still gives one fixed map."""
     family, knobs = MAP_LEVELS[level]
+    return generate(family, seed, **knobs)
+
+
+def generate(family, seed, **knobs):
+    """A map of a family for a game seed, with the fallback of map_for (tools use it with knobs
+    that are no named level)."""
     for attempt in range(20):
         try:
             return FAMILIES[family](seed + attempt * 1_000_000_007, **knobs)
-        except (ValueError, RuntimeError):
+        except (ValueError, RuntimeError, StopIteration):
             continue
-    raise RuntimeError(f'{level}: no valid map for seed {seed}')
+    raise RuntimeError(f'{family} {knobs}: no valid map for seed {seed}')

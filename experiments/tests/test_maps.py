@@ -20,6 +20,17 @@ class MapLevels(unittest.TestCase):
             races = [maps.map_for(name, s).race for s in range(100_000_000, 100_000_020)]
             self.assertGreaterEqual(min(races), 2.5, name)
 
+    def test_training_and_evaluation_maps_differ(self):
+        # Ring once had 3 layouts in all, so most evaluation maps were also training maps.
+        def key(m):
+            return m.grid.tobytes(), m.grid.shape, str(m.start), str(m.wand), str(m.stairs), str(m.monsters)
+        for name in maps.MAP_LEVELS:
+            train = [key(maps.map_for(name, s)) for s in range(1000)]
+            evaluation = [key(maps.map_for(name, s)) for s in range(100_000_000, 100_000_100)]
+            seen = set(train)
+            self.assertLessEqual(sum(k in seen for k in evaluation), 2, name)
+            self.assertGreaterEqual(len({k[0] for k in train}), 50, name)   # distinct layouts, not only placements
+
     def test_new_map_every_reset(self):
         env = AgentEnv('Ring3')
         try:
