@@ -146,6 +146,40 @@ class SelfImitationTests(unittest.TestCase):
         self.assertGreater(after, before + 0.5)
         self.assertEqual((stats['sil_games'], stats['sil_wins']), (1, 1))
 
+    def test_whole_games_are_padded_and_masked_for_memory(self):
+        sil = SelfImitation(num_envs=2, gamma=1.0, capacity=100)
+        obs = torch.arange(6.0).view(2, 3)
+        sil.record(obs, [1, 2], [0.0, 1.0], [False, True], [None, dict(level='Easy', success=True)])
+        sil.record(obs, [0, 2], [1.0, 1.0], [True, True], [dict(level='Hard', success=True)] * 2)
+        obs_, actions, returns, mask = sil.sample_games(40, np.random.default_rng(0))
+        self.assertEqual(obs_.shape[0], 2)
+        for column in range(mask.shape[1]):
+            length = int(mask[:, column].sum())
+            self.assertTrue(mask[:length, column].all())
+            if length == 2:  # the two-step Hard game: actions 1 then 0, returns 1 then 1
+                np.testing.assert_array_equal(actions[:, column], [1, 0])
+                np.testing.assert_allclose(returns[:, column], [1.0, 1.0])
+                np.testing.assert_allclose(obs_[1, column], [0.0, 1.0, 2.0])
+        self.assertEqual(set(int(mask[:, i].sum()) for i in range(mask.shape[1])), {1, 2})
+
+    def test_update_with_memory_raises_probability_of_the_won_game(self):
+        torch.manual_seed(0)
+        model = ActorCritic(4, 3, hidden=(16,), lstm=8)
+        optimizer = torch.optim.Adam(model.parameters(), lr=0.01, eps=1e-5)
+        sil = SelfImitation(num_envs=1, gamma=0.99, capacity=1000)
+        obs = torch.randn(2, 1, 4)
+        sil.record(obs[0], [1], [0.0], [False], [None])
+        sil.record(obs[1], [2], [1.0], [True], [dict(level='Pro', success=True)])
+
+        def logp():
+            logits = model.sequence(obs, model.initial_state(1))[0][:, 0]
+            return torch.log_softmax(logits, -1)[[0, 1], [1, 2]].sum().item()
+
+        before = logp()
+        c = dict(sil_updates=20, sil_batch=8, sil_coef=1.0, sil_value_coef=0.01, max_grad_norm=0.5)
+        sil_update(model, optimizer, sil, c, np.random.default_rng(0))
+        self.assertGreater(logp(), before + 0.5)
+
 
 class MemoryTests(unittest.TestCase):
     def setUp(self):

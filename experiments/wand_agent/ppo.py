@@ -279,7 +279,9 @@ class SelfImitation:
     so a rare win is learned from many times instead of once. Each level keeps
     its own buffer of at most `capacity` transitions (oldest games dropped) and
     gets an equal share of every batch, so thousands of short Easy wins cannot
-    crowd out a few Medium ones. Without memory (MLP) only.
+    crowd out a few Medium ones. With memory (LSTM) whole games are sampled
+    instead of single steps, since the memory at step t depends on all earlier
+    steps of the game: see sample_games.
     """
 
     def __init__(self, num_envs, gamma, capacity):
@@ -322,14 +324,42 @@ class SelfImitation:
             parts.append([x[index] for x in buffer['flat']])
         return tuple(torch.from_numpy(np.concatenate(x)) for x in zip(*parts))
 
+    def sample_games(self, batch, rng):
+        """Whole won games for a model with memory, padded to the longest one.
+
+        Each level gets an equal share of about batch steps: random games of that
+        level are drawn until its share is filled (at least one game). Returns
+        obs [T, B, D], actions [T, B], returns [T, B] and mask [T, B] (False on padding).
+        """
+        games = []
+        for buffer, share in zip(self.levels.values(), np.array_split(np.arange(batch), len(self.levels))):
+            stored, taken = buffer['games'], 0
+            while taken < max(1, len(share)):
+                game = stored[int(rng.integers(len(stored)))]
+                games.append(game)
+                taken += len(game[0])
+        steps, width = max(len(g[0]) for g in games), len(games)
+        obs = np.zeros((steps, width, games[0][0].shape[1]), np.float32)
+        actions, returns = np.zeros((steps, width), np.int64), np.zeros((steps, width), np.float32)
+        mask = np.zeros((steps, width), bool)
+        for i, (o, a, r) in enumerate(games):
+            obs[:len(o), i], actions[:len(o), i], returns[:len(o), i], mask[:len(o), i] = o, a, r, True
+        return tuple(torch.from_numpy(x) for x in (obs, actions, returns, mask))
+
 
 def sil_update(model, optimizer, sil, c, rng):
     stats = defaultdict(list)
     if not sil.levels:
         return {}
     for _ in range(c['sil_updates']):
-        obs, actions, returns = sil.sample(c['sil_batch'], rng)
-        logits, values = model(obs)
+        if model.recurrent:
+            obs, actions, returns, mask = sil.sample_games(c['sil_batch'], rng)
+            logits, values, _ = model.sequence(obs, model.initial_state(obs.shape[1]))
+            logits, values = logits[mask], values[mask]
+            actions, returns = actions[mask], returns[mask]
+        else:
+            obs, actions, returns = sil.sample(c['sil_batch'], rng)
+            logits, values = model(obs)
         gap = (returns - values[:, 0]).clamp_min(0)
         logp = Categorical(logits=logits).log_prob(actions)
         policy_loss = -(logp * gap.detach()).mean()
@@ -384,8 +414,6 @@ def check_config(c):
         raise ValueError('lstm must be 0 (off) or the number of LSTM units')
     if c['rnd'] and not 0 < c['rnd_update_proportion'] <= 1:
         raise ValueError('rnd_update_proportion must be in (0, 1]')
-    if c['sil'] and c['lstm']:
-        raise ValueError('Self-imitation (sil) is implemented without memory only (lstm 0)')
     if c['macro'] and c['env'] != 'wod':
         raise ValueError('Macro-actions exist only for MiniHack (env wod)')
     if (c['text'] or c['on_item']) and c['env'] != 'wod':
