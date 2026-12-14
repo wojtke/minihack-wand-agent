@@ -165,7 +165,7 @@ class Oracle:
         level = read_level(self.env.native)
         walk = level.walkable()
         here = tuple(int(v) for v in raw['blstats'][:2])
-        minotaur = level.monster(MINOTAUR)
+        minotaur = level.monster(MINOTAUR, near=here)   # the closest one on horde maps
         blocked = frozenset([minotaur]) if minotaur else frozenset()
         if self.jitter and self.rng.random() < self.jitter:
             moves = [k for k, (dx, dy) in DIRECTIONS.items()
@@ -367,7 +367,7 @@ def spot_search(level, seed, prefix=(), margins=(3, 6), risky=(False, True), lim
         level_now = read_level(env.native)
         walk = level_now.walkable()
         here = tuple(int(v) for v in env.raw['blstats'][:2])
-        minotaur, wands, stairs = level_now.monster(MINOTAUR), level_now.wands(), level_now.stairs()
+        minotaur, wands, stairs = level_now.monster(MINOTAUR, near=here), level_now.wands(), level_now.stairs()
         if not (minotaur and wands and stairs):
             spots = [None]
         else:
@@ -422,7 +422,7 @@ def start_facts(env, seed):
     level = read_level(env.native, env.raw)
     walk = level.walkable()
     player = tuple(int(v) for v in env.raw['blstats'][:2])
-    wands, minotaur, stairs = level.wands(), level.monster(MINOTAUR), level.stairs(down=True)
+    wands, minotaur, stairs = level.wands(), level.monster(MINOTAUR, near=player), level.stairs(down=True)
     wand = wands[0] if wands else None
     facts = dict(player=list(player), wand=list(wand) if wand else None,
                  minotaur=list(minotaur) if minotaur else None, stairs=list(stairs[0]) if stairs else None,

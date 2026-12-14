@@ -187,12 +187,12 @@ class _Truth:
             return None
         player = tuple(int(v) for v in env.raw['blstats'][:2])
         glyphs = level.glyphs(env.raw['glyphs'], player, self.appearance)
-        wands, minotaur = level.wands(), level.monster('minotaur')
+        wands, minotaur = level.wands(), level.monster('minotaur', near=player)
         via = []
         if minotaur and self.minotaur and max(abs(minotaur[0] - self.minotaur[0]),
                                               abs(minotaur[1] - self.minotaur[1])) > 1:
             # Track entries newer than the previous frame's square, oldest first.
-            track = level.track('minotaur')
+            track = level.track('minotaur', near=player)
             if tuple(self.minotaur) in track:
                 via = [list(p) for p in reversed(track[:track.index(tuple(self.minotaur))])]
         self.minotaur = minotaur

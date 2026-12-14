@@ -5,7 +5,7 @@ import numpy as np
 from wand_agent.agents import QAgent, RandomAgent, load_agent
 from wand_agent.env import MACRO_NAMES, AgentEnv
 from wand_agent.features import DIM
-from wand_agent.native import HORIZONS, KEYS, LEVELS, MAP_LEVEL_NAMES
+from wand_agent.native import ALL_LEVELS, HORIZONS, KEYS, LEVELS
 from wand_agent.vector import TRAIN_SEED_LIMIT, VectorEnv
 
 
@@ -80,7 +80,7 @@ class VectorTests(unittest.TestCase):
         for processes in (False, True):
             with VectorEnv(('Easy',) * 3, seed=5, processes=processes, workers=2) as env:
                 out = [env.reset()]
-                env.set_level_weights([0, 0, 0, 1] + [0] * len(MAP_LEVEL_NAMES))  # then the map levels
+                env.set_level_weights([0, 0, 0, 1] + [0] * (len(ALL_LEVELS) - 4))  # none of the others
                 for _ in range(HORIZONS['Easy'] + 5):
                     obs, rewards, dones, infos = env.step([KEYS.index('f')] * 3)
                     out.append((obs, rewards, dones, [i and (i['level'], i['seed'], i['steps']) for i in infos]))

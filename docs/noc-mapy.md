@@ -4,6 +4,48 @@
 > woda kodowana jak podłoga, SIL przeważający Pro). Agenty na mapach trenujemy od nowa; ten opis zostaje
 > jako zapis, co zrobiono i co poprawiono.
 
+## Test lustrzany: czy agent radzi sobie z odbitymi poziomami? (14.12, aktualne)
+
+Easy–Hard z MiniHacka zawsze stawiają gracza po lewej, a minotaura i schody po prawej (nasz generator map
+skopiował ten schemat). Nic w zadaniu ani w NetHacku tego nie wymaga. `wand_agent/mirrored.py` dodaje
+EasyMirror, MediumMirror i HardMirror: te same poziomy odbite w poziomie, z identyczną resztą (autopickup,
+nagrody, limity kroków, akcje, także obszar startu Hard sięgający w ścianę). Tylko do ewaluacji.
+
+Stare LSTM-kd (`6-tekst/text-lstm-kd-30m-s1..s8`, trenowane na Easy–Pro), 200 gier na poziom, greedy
+(wyniki: `experiments/runs/eval/lustro-stary-lstm-kd/`):
+
+| Seed | Easy | EasyMirror | Medium | MediumMirror | Hard | HardMirror |
+|---|---|---|---|---|---|---|
+| 1 | 200 | 200 | 200 | 0 | 169 | 9 |
+| 2 | 200 | 200 | 200 | 0 | 169 | 27 |
+| 3 | 200 | 197 | 200 | 0 | 169 | 0 |
+| 4 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 5 | 200 | 200 | 200 | 0 | 169 | 22 |
+| 6 | 200 | 200 | 200 | 2 | 169 | 0 |
+| 7 | 200 | 197 | 200 | 3 | 169 | 12 |
+| 8 | 200 | 200 | 200 | 0 | 169 | 4 |
+
+Seed 4 to nieudany run (0% także na oryginałach); zakresy niżej dotyczą 7 udanych seedów.
+
+- **Medium odbite: 0–1,5% zamiast 100%.** Wszystkie gry seeda 2 kończą się limitem kroków: agent stoi na
+  starcie i w kółko próbuje użyć różdżki (`z`) i rzucić (`f`) („You don't have anything to zap”), choć różdżka
+  leży pole obok, po lewej. Ani razu nie idzie w prawo. Minotaur śpi, więc agent nie ginie.
+- **Hard odbite: 0–13,5% zamiast 84,5%** (seed 2: 154 śmierci, 27 wygranych, 19 limitów); agent chodzi
+  częściej w lewo niż w prawo, ale nie wykonuje zadania.
+- **Easy odbite bez zmian**: różdżka leży na polu startu, a minotaur jest widoczny, więc kierunek wynika z obserwacji.
+- **Przyczyną jest tylko odbicie** (przegląd poziomów): odbite poziomy są dokładnymi lustrami oryginałów
+  (te same ustawienia, nagrody, limity, obserwacje lustrzane krok po kroku, wyrocznia wygrywa 100% na obu).
+  Gdy temu samemu agentowi na lustrze podać odbite z powrotem cechy i odbić jego akcje, ma dokładnie wynik
+  z oryginału (Medium 100/100, Hard 84/100); bez tego 0/100 i 3/100.
+- Wniosek: agent nie nauczył się reguły niezależnej od kierunku („podejdź do różdżki, strzel w minotaura”).
+  Nie chodzi dosłownie „w prawo”: odbite sytuacje są dla niego spoza treningu i polityka wpada w pętlę.
+  To argument za mapami z losowym układem i odbiciami.
+- Uwaga przy porównaniach: na Hard i HardMirror ten sam seed daje start i różdżkę przesunięte, a nie
+  odbite (rozkład jest ten sam, więc porównania zbiorcze są uczciwe, par „ten sam seed” nie).
+
+**Generator map**: seed mapy wybiera teraz też odbicie (brak, lewo–prawo, góra–dół, oba; po ok. 25%), więc w nowych
+mapach start bywa po każdej stronie. Obrót o 90° odpada: plansza NetHacka ma 21 wierszy, a nasze mapy są szersze.
+
 ## Co uruchomiono
 Wszystkie runy: LSTM 128, wejście tekstowe, adaptacyjny mix 14 poziomów (min. udział 0,03), RND, kształtowanie „kd”
 (`kill_bonus 0.5`, `frozen_penalty 0.01`, `drop_penalty 0.05`), 30 mln kroków w planie, konfiguracja

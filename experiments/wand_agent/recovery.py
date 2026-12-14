@@ -45,7 +45,7 @@ def situation(env, seed, prefix):
     level = read_level(env.native)
     walk = level.walkable()
     here = tuple(int(v) for v in env.raw['blstats'][:2])
-    minotaur, wands, stairs = level.monster(MINOTAUR), level.wands(), level.stairs()
+    minotaur, wands, stairs = level.monster(MINOTAUR, near=here), level.wands(), level.stairs()
     out = dict(player=list(here), minotaur=list(minotaur) if minotaur else None,
                wand=list(wands[0]) if wands else None)
     if minotaur and wands and stairs:

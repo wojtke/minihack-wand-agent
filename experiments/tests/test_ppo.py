@@ -11,7 +11,7 @@ import torch
 from wand_agent.agents import PPOAgent, load_agent
 from wand_agent.env import AgentEnv
 from wand_agent.features import DIM, PublicMemory
-from wand_agent.native import KEYS
+from wand_agent.native import ALL_LEVELS, KEYS
 from wand_agent.ppo import (ActorCritic, SelfImitation, check_config, compute_gae, entropy_coef, level_mix, load_model,
                             length_groups, pad_games, ppo_update, save_model, sil_update)
 from wand_agent.rnd import RND, RunningMeanStd
@@ -330,8 +330,8 @@ class LevelMixTests(unittest.TestCase):
     def test_levels_outside_the_mix_get_nothing_and_unplayed_levels_count_as_lost(self):
         window = dict(Medium=[dict(success=True, steps=10)])
         target, chance = level_mix(window, ['Medium', 'Pro'], 0.1)
-        np.testing.assert_allclose(target, [0, 0.1, 0, 0.9] + [0] * 10)
-        np.testing.assert_allclose(chance, [0, 0.1, 0, 0.9] + [0] * 10)  # unknown length: the mean of known ones
+        np.testing.assert_allclose(target, [0, 0.1, 0, 0.9] + [0] * (len(ALL_LEVELS) - 4))
+        np.testing.assert_allclose(chance, [0, 0.1, 0, 0.9] + [0] * (len(ALL_LEVELS) - 4))  # unknown length: the mean of known ones
 
 
 class EntropyScheduleTests(unittest.TestCase):

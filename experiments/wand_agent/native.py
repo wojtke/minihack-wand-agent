@@ -6,13 +6,18 @@ from tempfile import TemporaryDirectory
 import gymnasium as gym
 import minihack  # noqa: F401 - registers the environments
 
+from . import mirrored  # noqa: F401 - registers the mirrored Easy-Hard
+
 LEVELS = ("Easy", "Medium", "Hard", "Pro")
 KEYS = "kljhunby,zf"
 HORIZONS = dict(zip(LEVELS, (50, 150, 400, 1000)))
 # Generated map levels (maps.MAP_LEVELS, kept in step by tests/test_maps.py): a new map every game.
 MAP_LEVEL_NAMES = ('Arena', 'ArenaPillars', 'Ring', 'Ring3', 'River', 'River3', 'Peek4', 'Peek6', 'Horde2', 'Horde3')
-ALL_LEVELS = LEVELS + MAP_LEVEL_NAMES
+# Easy-Hard mirrored left-right (mirrored.py), for evaluation: did the agent learn more than "walk right"?
+MIRROR_LEVELS = ('EasyMirror', 'MediumMirror', 'HardMirror')
+ALL_LEVELS = LEVELS + MAP_LEVEL_NAMES + MIRROR_LEVELS
 HORIZONS.update(dict.fromkeys(MAP_LEVEL_NAMES, 400))
+HORIZONS.update(zip(MIRROR_LEVELS, (50, 150, 400)))
 OBSERVATIONS = ("glyphs", "chars", "colors", "blstats", "message", "inv_strs", "inv_letters")
 
 

@@ -54,7 +54,7 @@ class Level:
         self.typ, self.flags = typ, flags      # [y, x] arrays, width COLNO - 1
         self.objects = objects                 # [(x, y, otyp)]
         self.monsters = monsters               # [(x, y, mnum, name)]
-        self.tracks = tracks or {}             # {name: [(x, y), ...]} last squares, newest first
+        self.tracks = tracks or {}             # {(x, y): [(x, y), ...]} per monster square: its last squares, newest first
 
     @property
     def height(self):
@@ -71,12 +71,18 @@ class Level:
         ys, xs = np.nonzero((self.typ == STAIRS) & (self.flags == (LA_DOWN if down else LA_UP)))
         return [(int(x), int(y)) for y, x in zip(ys, xs)]
 
-    def track(self, name):
-        """The monster's last squares before its current one, newest first."""
-        return self.tracks.get(name, [])
+    def track(self, name, near=None):
+        """The last squares before its current one of the monster monster(name, near), newest first."""
+        return self.tracks.get(self.monster(name, near), [])
 
-    def monster(self, name):
-        return next(((x, y) for x, y, _, n in self.monsters if n == name), None)
+    def monster(self, name, near=None):
+        """Square of a monster with this name: the closest one to near (x, y) when there are several
+        (horde maps), else the first in memory order, which is the leftmost one."""
+        squares = [(x, y) for x, y, _, n in self.monsters if n == name]
+        if near is None or not squares:
+            return squares[0] if squares else None
+        return min(squares, key=lambda p: (max(abs(p[0] - near[0]), abs(p[1] - near[1])),
+                                           abs(p[0] - near[0]) + abs(p[1] - near[1])))
 
     def wands(self):
         return [(x, y) for x, y, otyp in self.objects if is_wand(otyp)]
@@ -165,7 +171,7 @@ def _read(base):
         name = _cstring(ctypes.c_void_p.from_address(data).value)
         monsters.append((int(x) - 1, int(y), int(mnum), name))
         raw_track = ctypes.string_at(mon + MONST_TRACK, 2 * MTSZ)
-        tracks[name] = [(raw_track[2 * i] - 1, raw_track[2 * i + 1]) for i in range(MTSZ) if raw_track[2 * i]]
+        tracks[(int(x) - 1, int(y))] = [(raw_track[2 * i] - 1, raw_track[2 * i + 1]) for i in range(MTSZ) if raw_track[2 * i]]
     return Level(typ, flags, objects, monsters, tracks)
 
 

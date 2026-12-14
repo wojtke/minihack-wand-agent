@@ -38,6 +38,7 @@ class MapSpec:
     seed: int = 0
     asleep: bool = False          # monsters start asleep and wake when the player comes near
     race: float = None            # head start in the race for the wand (race_of), set by the families
+    mirror: str = ''              # '', 'x', 'y' or 'xy': how the family's map was flipped (see mirrored)
 
     @property
     def name(self):
@@ -463,12 +464,35 @@ def map_for(level, seed):
     return generate(family, seed, **knobs)
 
 
-def generate(family, seed, **knobs):
+def generate(family, seed, mirror=True, **knobs):
     """A map of a family for a game seed, with the fallback of map_for (tools use it with knobs
-    that are no named level)."""
+    that are no named level).
+
+    The families always build the start on the left and the stairs on the right, as in the
+    original Easy-Hard. With mirror=True the seed also picks one of four flips (none, left-right,
+    up-down, both), so that "walk right" is no rule of the maps.
+    """
     for attempt in range(20):
         try:
-            return FAMILIES[family](seed + attempt * 1_000_000_007, **knobs)
+            out = FAMILIES[family](seed + attempt * 1_000_000_007, **knobs)
+            break
         except (ValueError, RuntimeError, StopIteration):
             continue
-    raise RuntimeError(f'{family} {knobs}: no valid map for seed {seed}')
+    else:
+        raise RuntimeError(f'{family} {knobs}: no valid map for seed {seed}')
+    if not mirror:
+        return out
+    flip = int(np.random.default_rng([seed, 1]).integers(4))   # its own stream: the maps stay as before
+    return mirrored(out, flip_x=bool(flip & 1), flip_y=bool(flip & 2))
+
+
+def mirrored(spec, flip_x=False, flip_y=False):
+    """The same map flipped left-right and/or up-down; distances and the race for the wand are unchanged."""
+    h, w = spec.grid.shape
+
+    def place(p):
+        return (w - 1 - p[0] if flip_x else p[0], h - 1 - p[1] if flip_y else p[1])
+    grid = spec.grid[::-1 if flip_y else 1, ::-1 if flip_x else 1].copy()
+    return MapSpec(spec.family, spec.knobs, grid, place(spec.start), place(spec.wand), place(spec.stairs),
+                   [(name, place(p)) for name, p in spec.monsters], spec.lit, spec.horizon, spec.seed,
+                   spec.asleep, spec.race, 'x' * flip_x + 'y' * flip_y)
