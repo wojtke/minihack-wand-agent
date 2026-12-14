@@ -14,7 +14,7 @@ import torch
 
 from .agents import load_agent
 from .env import AgentEnv
-from .native import LEVELS
+from .native import ALL_LEVELS, LEVELS
 
 
 def wilson(wins, games):
@@ -59,7 +59,8 @@ def main():
     p.add_argument('--model', default='checkpoints/shared-best.npz', help="Checkpoint path or 'random'")
     p.add_argument('--games', type=int, default=100)
     p.add_argument('--seed-start', type=int, default=100_000_000)
-    p.add_argument('--levels', nargs='+', choices=LEVELS, default=list(LEVELS))
+    p.add_argument('--levels', nargs='+', choices=ALL_LEVELS, default=list(LEVELS),
+                   help='Original levels and/or generated map levels (maps.MAP_LEVELS)')
     p.add_argument('--workers', type=int, default=len(LEVELS), help='Levels evaluated at once')
     p.add_argument('--sample', action='store_true', help='PPO: draw actions from the policy instead of the most likely one')
     p.add_argument('--out', type=Path, default=Path('runs/evaluation.json'))

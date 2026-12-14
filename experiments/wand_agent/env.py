@@ -45,11 +45,14 @@ plays the native inputs z, f, d inside this wrapper and stops early if a prompt
 does not appear or the game ends. Every native input still counts against the
 action limit and its time penalty, so evaluation is on the same native game.
 """
+from contextlib import chdir
+from tempfile import TemporaryDirectory
+
 import numpy as np
 from nle import nethack
 
 from .features import MONSTER, PublicMemory
-from .native import HORIZONS, KEYS, make_env, text
+from .native import HORIZONS, KEYS, MAP_LEVEL_NAMES, make_env, text
 from .terminal import FinalObservation
 
 DIRECTIONS = 'kljhunby'
@@ -77,9 +80,20 @@ class AgentEnv:
         self.frozen_penalty = frozen_penalty
         self.kill_bonus, self.drop_penalty, self.waste_penalty = kill_bonus, drop_penalty, waste_penalty
         self.obs_dim = PublicMemory(on_item, text).dim
-        self.native = FinalObservation(make_env(level))
+        self.map_level = isinstance(level, str) and level in MAP_LEVEL_NAMES
+        self.spec = None
+        if self.map_level:   # a generated level: every reset(seed) builds the map of that seed
+            from .maps import make_env as make_map_env, map_for
+            self.native = FinalObservation(make_map_env(map_for(level, 0)))
+        elif isinstance(level, str):
+            self.native = FinalObservation(make_env(level))
+            assert self.native.unwrapped._max_episode_steps == HORIZONS[level]
+        else:   # one fixed generated map (maps.MapSpec)
+            from .maps import make_env as make_map_env
+            self.spec = level
+            self.native = FinalObservation(make_map_env(level))
+            self.level = level.name
         assert ''.join(chr(int(a)) for a in self.native.unwrapped.actions) == KEYS
-        assert self.native.unwrapped._max_episode_steps == HORIZONS[level]
         self.active = False
 
     @property
@@ -87,6 +101,12 @@ class AgentEnv:
         return len(MACRO_NAMES) if self.macro else len(KEYS)
 
     def reset(self, seed):
+        if self.map_level:
+            from .maps import map_for
+            self.spec = map_for(self.level, seed)
+            # The level compiler's script does not quote its working path (see native.make_env).
+            with TemporaryDirectory(prefix='wand-level-') as directory, chdir(directory):
+                self.native.unwrapped.update(self.spec.to_des())
         self.raw, _ = self.native.reset(seed=seed)
         self.memory = PublicMemory(self.on_item, self.text)
         self.elapsed = 0

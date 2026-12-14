@@ -30,7 +30,7 @@ from torch.distributions import Categorical
 
 from .features import TEXT_DIM
 from .rnd import RND
-from .native import LEVELS
+from .native import ALL_LEVELS as LEVELS  # the original four and the generated map levels
 from .toy import MemoryCue
 from .vector import GymVector, VectorEnv
 

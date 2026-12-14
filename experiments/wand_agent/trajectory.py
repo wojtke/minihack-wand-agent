@@ -329,7 +329,9 @@ def record_game(agent, level, seed, label='', on_item=False, text_input=False):
     if truth:
         full, extra = truth.to_dict(board['legend'])
         board['legend'].update(extra)
-    return dict(label=label, level=level, seed=int(seed), horizon=HORIZONS[level],
+    generated = not isinstance(level, str)   # a generated map (maps.MapSpec)
+    return dict(label=label, level=level.name if generated else level, seed=int(seed),
+                horizon=level.horizon if generated else HORIZONS[level],
                 policy='sample' if getattr(agent, 'sample', False) else 'greedy', on_item=on_item, text=text_input,
                 actions=names, value_heads=value_heads, result=metrics,
                 map=board, truth=full, frames=frames, steps=steps, summary=summarize(frames, steps, names, metrics))

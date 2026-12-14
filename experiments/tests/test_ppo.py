@@ -254,6 +254,8 @@ class LevelMixTests(unittest.TestCase):
         window = dict(Easy=games(10, 10, 3), Medium=games(10, 10, 10), Hard=games(5, 10, 50), Pro=games(0, 10, 300))
         target, chance = level_mix(window, ['Easy', 'Medium', 'Hard', 'Pro'], 0.05)
         # Losses 0, 0, 0.5, 1: the 0.8 left after the minimum goes 1/3 to Hard and 2/3 to Pro.
+        np.testing.assert_allclose(target[4:], 0)   # generated map levels are not in this mix
+        target, chance = target[:4], chance[:4]
         np.testing.assert_allclose(target, [0.05, 0.05, 0.05 + 0.8 / 3, 0.05 + 1.6 / 3])
         per_step = target / np.array([3, 10, 50, 300])
         np.testing.assert_allclose(chance, per_step / per_step.sum())
@@ -261,8 +263,8 @@ class LevelMixTests(unittest.TestCase):
     def test_levels_outside_the_mix_get_nothing_and_unplayed_levels_count_as_lost(self):
         window = dict(Medium=[dict(success=True, steps=10)])
         target, chance = level_mix(window, ['Medium', 'Pro'], 0.1)
-        np.testing.assert_allclose(target, [0, 0.1, 0, 0.9])
-        np.testing.assert_allclose(chance, [0, 0.1, 0, 0.9])  # unknown length: the mean of known ones
+        np.testing.assert_allclose(target, [0, 0.1, 0, 0.9] + [0] * 10)
+        np.testing.assert_allclose(chance, [0, 0.1, 0, 0.9] + [0] * 10)  # unknown length: the mean of known ones
 
 
 class EntropyScheduleTests(unittest.TestCase):

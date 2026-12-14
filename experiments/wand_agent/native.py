@@ -9,6 +9,10 @@ import minihack  # noqa: F401 - registers the environments
 LEVELS = ("Easy", "Medium", "Hard", "Pro")
 KEYS = "kljhunby,zf"
 HORIZONS = dict(zip(LEVELS, (50, 150, 400, 1000)))
+# Generated map levels (maps.MAP_LEVELS, kept in step by tests/test_maps.py): a new map every game.
+MAP_LEVEL_NAMES = ('Arena', 'ArenaPillars', 'Ring', 'Ring3', 'River', 'River3', 'Peek4', 'Peek6', 'Horde2', 'Horde3')
+ALL_LEVELS = LEVELS + MAP_LEVEL_NAMES
+HORIZONS.update(dict.fromkeys(MAP_LEVEL_NAMES, 400))
 OBSERVATIONS = ("glyphs", "chars", "colors", "blstats", "message", "inv_strs", "inv_letters")
 
 

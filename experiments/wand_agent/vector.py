@@ -21,7 +21,7 @@ import numpy as np
 
 from .env import MACRO_NAMES, AgentEnv
 from .features import obs_dim
-from .native import KEYS, LEVELS
+from .native import ALL_LEVELS, KEYS, LEVELS
 
 TRAIN_SEED_LIMIT = 100_000_000
 
@@ -54,7 +54,7 @@ class Game:
 
     def reset(self):
         if self.weights is not None:
-            self.level = LEVELS[self.level_rng.choice(len(LEVELS), p=self.weights)]
+            self.level = ALL_LEVELS[self.level_rng.choice(len(ALL_LEVELS), p=self.weights)]
             self.env = self._env(self.level)
         self.seed = int(self.rng.integers(0, TRAIN_SEED_LIMIT))
         return self.env.reset(self.seed)
@@ -109,7 +109,7 @@ class VectorEnv:
                  processes=True, workers=None, **options):
         """options: further AgentEnv settings (wand_bonus, death_penalty, align_bonus, gamma, macro, on_item, text)."""
         self.levels = tuple(levels)
-        unknown = set(self.levels) - set(LEVELS)
+        unknown = set(self.levels) - set(ALL_LEVELS)
         if unknown:
             raise ValueError(f'Unknown levels: {sorted(unknown)}')
         seeds = np.random.SeedSequence(seed).spawn(len(self.levels))
@@ -144,10 +144,10 @@ class VectorEnv:
         return len(self.levels)
 
     def set_level_weights(self, weights):
-        """From now on, every game slot draws the level of its next game from weights (one per LEVELS)."""
+        """From now on, every game slot draws the level of its next game from weights (one per ALL_LEVELS)."""
         weights = np.asarray(weights, np.float64)
-        if weights.shape != (len(LEVELS),) or (weights < 0).any() or not np.isclose(weights.sum(), 1):
-            raise ValueError(f'Expected {len(LEVELS)} nonnegative weights that sum to 1, got {weights}')
+        if weights.shape != (len(ALL_LEVELS),) or (weights < 0).any() or not np.isclose(weights.sum(), 1):
+            raise ValueError(f'Expected {len(ALL_LEVELS)} nonnegative weights that sum to 1, got {weights}')
         weights = weights / weights.sum()
         if self.processes:
             for pipe in self.pipes:
