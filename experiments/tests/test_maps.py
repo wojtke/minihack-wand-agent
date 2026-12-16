@@ -31,6 +31,21 @@ class MapLevels(unittest.TestCase):
             self.assertLessEqual(sum(k in seen for k in evaluation), 2, name)
             self.assertGreaterEqual(len({k[0] for k in train}), 50, name)   # distinct layouts, not only placements
 
+    def test_training_without_flips(self):
+        for options, flips in (({}, {'', 'x', 'y', 'xy'}), ({'mirror_maps': False}, {''})):
+            env = AgentEnv('Arena', **options)
+            try:
+                seen = set()
+                for seed in range(40):
+                    env.reset(seed)
+                    seen.add(env.spec.mirror)
+                    start = tuple(map(int, env.raw['blstats'][:2]))
+                    stairs = read_level(env.native, env.raw).stairs()[0]
+                    self.assertEqual(start[0] > stairs[0], 'x' in env.spec.mirror)
+                self.assertEqual(seen, flips)
+            finally:
+                env.close()
+
     def test_seed_picks_a_flip_and_the_game_shows_it(self):
         flips = {maps.map_for('Arena', s).mirror for s in range(100_000_000, 100_000_040)}
         self.assertEqual(flips, {'', 'x', 'y', 'xy'})

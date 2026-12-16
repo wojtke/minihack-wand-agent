@@ -457,11 +457,12 @@ MAP_LEVELS = {
 MAP_HORIZON = 400
 
 
-def map_for(level, seed):
+def map_for(level, seed, mirror=True):
     """The map of a level for a game seed. A seed for which the generator finds no valid map
-    (rare) falls back to derived seeds, so every game seed still gives one fixed map."""
+    (rare) falls back to derived seeds, so every game seed still gives one fixed map.
+    mirror=False: the same map as built, never flipped (see generate)."""
     family, knobs = MAP_LEVELS[level]
-    return generate(family, seed, **knobs)
+    return generate(family, seed, mirror, **knobs)
 
 
 def generate(family, seed, mirror=True, **knobs):

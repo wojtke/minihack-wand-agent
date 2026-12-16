@@ -67,7 +67,7 @@ WASTE_MESSAGES = ('What a strange direction', "You don't have anything to zap", 
 class AgentEnv:
     def __init__(self, level, visit_bonus=0.0, bonus_cap=2.0, wand_bonus=0.0, death_penalty=0.0,
                  align_bonus=0.0, gamma=0.99, macro=False, on_item=False, text=False,
-                 frozen_penalty=0.0, kill_bonus=0.0, drop_penalty=0.0, waste_penalty=0.0):
+                 frozen_penalty=0.0, kill_bonus=0.0, drop_penalty=0.0, waste_penalty=0.0, mirror_maps=True):
         if min(visit_bonus, bonus_cap, wand_bonus, death_penalty, align_bonus, frozen_penalty,
                kill_bonus, drop_penalty, waste_penalty) < 0:
             raise ValueError('Bonuses and penalties must be nonnegative')
@@ -81,10 +81,11 @@ class AgentEnv:
         self.kill_bonus, self.drop_penalty, self.waste_penalty = kill_bonus, drop_penalty, waste_penalty
         self.obs_dim = PublicMemory(on_item, text).dim
         self.map_level = isinstance(level, str) and level in MAP_LEVEL_NAMES
+        self.mirror_maps = mirror_maps   # generated levels: flip maps at random (training ablation)
         self.spec = None
         if self.map_level:   # a generated level: every reset(seed) builds the map of that seed
             from .maps import make_env as make_map_env, map_for
-            self.native = FinalObservation(make_map_env(map_for(level, 0)))
+            self.native = FinalObservation(make_map_env(map_for(level, 0, mirror_maps)))
         elif isinstance(level, str):
             self.native = FinalObservation(make_env(level))
             assert self.native.unwrapped._max_episode_steps == HORIZONS[level]
@@ -103,7 +104,7 @@ class AgentEnv:
     def reset(self, seed):
         if self.map_level:
             from .maps import map_for
-            self.spec = map_for(self.level, seed)
+            self.spec = map_for(self.level, seed, self.mirror_maps)
             # The level compiler's script does not quote its working path (see native.make_env).
             with TemporaryDirectory(prefix='wand-level-') as directory, chdir(directory):
                 self.native.unwrapped.update(self.spec.to_des())
