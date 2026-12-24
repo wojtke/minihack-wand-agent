@@ -107,6 +107,31 @@ class PoliteQueueTests(unittest.TestCase):
             self.assertLess(log.index('started small2'), log.index('started large'))   # what fits goes first
             self.assertLess(log.index('finished small '), log.index('started large'))
 
+    def test_stopping_a_queue_started_in_the_background_stops_its_jobs(self):
+        """A shell starts background programs with Ctrl-C ignored; on 24.12.2026 the jobs therefore outlived the queue."""
+        with tempfile.TemporaryDirectory() as folder:
+            path, saved = Path(folder, 'queue.json'), Path(folder, 'saved')
+            work = f'import time\ntry:\n    time.sleep(60)\nexcept KeyboardInterrupt:\n    open({str(saved)!r}, "w").close()'
+            path.write_text(json.dumps(dict(limits=dict(LIMITS, day=90, night=90), cpu_per_job=5, memory_per_job=5, jobs=[
+                dict(name='saves', command=[sys.executable, '-c', work]), dict(name='stubborn', command=['sh', '-c', 'trap "" INT; sleep 60'])])))
+            program = f"""import sys; sys.path.insert(0, {str(Path(polite_queue.__file__).parent)!r}); import polite_queue as q
+q.measure, q.SAMPLE, q.SETTLE, q.PATIENCE = lambda jobs: (5, 5, True, False), 0.05, 0.1, 2
+sys.argv = ['polite_queue.py', {str(path)!r}]; q.main()"""
+            queue = subprocess.Popen(['sh', '-c', 'trap "" INT; exec "$0" -c "$1"', sys.executable, program])
+            state = path.with_suffix('.state.json')
+            for _ in range(200):
+                time.sleep(0.05)
+                jobs = json.loads(state.read_text() or '{}').get('running', {}) if state.exists() else {}
+                if len(jobs) == 2:
+                    break
+            time.sleep(0.5)   # let the job reach its sleep
+            queue.terminate()
+            self.assertEqual((queue.wait(20), len(jobs)), (0, 2))
+            self.assertTrue(saved.exists())
+            time.sleep(0.2)
+            for pid in jobs.values():
+                self.assertNotIn(str(pid), subprocess.run(['ps', '-o', 'pid=,stat=', '-p', str(pid)], capture_output=True, text=True).stdout.replace('Z', ''))
+
     def test_the_next_queue_takes_over_running_jobs(self):
         driver = f"""if True:
             import importlib.util, sys

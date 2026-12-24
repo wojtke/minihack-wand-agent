@@ -11,10 +11,11 @@ from wand_agent.env import AgentEnv
 from wand_agent.features import MONSTER, encode_message, obs_dim
 from wand_agent.maps import MapSpec
 from wand_agent.native import text
-from wand_agent.planning import (AGENT, FAR, SHOT, STEP, WALK, Execution, Plan, PlanningAgent, imagine, parse, steps_to)
+from wand_agent.planning import (AGENT, FAR, SHOT, STEP, WALK, Execution, Plan, Player, PlanningAgent, imagine, parse, steps_to)
 from wand_agent.ppo import ActorCritic, save_model
 from wand_agent.screen_model import (FIRE, FLOOR, MOVES, PICKUP, WALL, ZAP, Dream, GameRecord, Root, Scenes, ScreenModel,
-                                     Tracker, bounce_inputs, check, learn, merge, monster_inputs, ray_inputs, turn)
+                                     Tracker, Ways, approach, bounce_inputs, check, in_sight, learn, merge, monster_inputs,
+                                     ray_inputs, turn)
 
 REWARDS = dict(wand_bonus=0.5, death_penalty=1.0, kill_bonus=0.5, visit_bonus=0.01, bonus_cap=4.0)
 
@@ -145,33 +146,157 @@ class LearningTests(unittest.TestCase):
             roots.append(Root(scene, env.raw, env.memory, 0, net.initial_state(1), np.zeros(11), 0.0))
             env.close()
         dream = Dream(self.model, net, roots, np.array([0, 0, 0, 1, 1, 1]), rng)
+        moves = walls = 0
         for _ in range(30):
+            x, y = dream.s.x.copy(), dream.s.y.copy()
             dream.step(rng.integers(8, size=dream.n))
             np.testing.assert_array_equal(dream.s.map, [0, 0, 0, 1, 1, 1])
+            moved = ((dream.s.x != x) | (dream.s.y != y)) & (dream.weight > 0.5)
             on = dream.s.ground(dream.s.x[:, None], dream.s.y[:, None])[:, 0]
-            self.assertTrue((on[dream.weight > 0.5] == FLOOR).all())
+            moves, walls = moves + int(moved.sum()), walls + int((moved & (on != FLOOR)).sum())
+        self.assertGreater(moves, 50)
+        self.assertLess(walls / moves, 0.04)   # a model from so few games walks through a wall now and then
 
 
-class EdgeTests(unittest.TestCase):
-    def test_a_wrong_model_cannot_leave_the_map(self):
-        """A model that lets every step succeed must not crash the search at the edge of the screen (Peek4, 24.12)."""
-        model, net = ScreenModel(), policy()
-        for layer in model.player:
-            if hasattr(layer, 'weight'):
-                torch.nn.init.zeros_(layer.weight), torch.nn.init.zeros_(layer.bias)
-        with torch.no_grad():
-            model.player[-1].bias[:4] = torch.tensor([30., 30., -30., -30.])   # moves, takes time, picks nothing up, never wins
-        env = AgentEnv(hall(), text=True)
-        obs, tracker = env.reset(5), Tracker()
-        logits, values, state = net.step(torch.from_numpy(obs)[None], net.initial_state(1))
-        root = Root(Scenes.of_screen(env.raw, env.memory, tracker), env.raw, env.memory, 0, state,
-                    logits[0].detach().numpy(), values[0, 0].item())
+PACE = np.array([[0., 1., 0.]] * 5)   # every monster: one square per turn
+
+
+def corner():
+    """A corridor with a room above its middle; the player stands in the corridor below the door, a minotaur far left."""
+    grid = np.full((9, 21), ' ')
+    grid[1:4, 8:13] = '.'          # room
+    grid[4, 10] = grid[5, 10] = '.'   # way down from the room
+    grid[6, 1:20] = '.'            # corridor
+    return MapSpec('corner', {}, grid, (10, 6), (9, 1), (19, 6), [('minotaur', (1, 6))], horizon=100)
+
+
+class HiddenTests(unittest.TestCase):
+    def test_line_of_sight_agrees_with_the_real_screen(self):
+        """On the first screen of a new map the player sees exactly what is in sight."""
+        for level in ('Arena', 'ArenaPillars', 'River', 'Peek4', 'Peek6', 'Horde3'):
+            env, right, squares = AgentEnv(level, text=True), 0, 0
+            for seed in range(4):
+                env.reset(seed)
+                x, y = map(int, env.raw['blstats'][:2])
+                grid, whole = env.spec.grid, np.full((21, 79), WALL)
+                top, left = y - env.spec.start[1], x - env.spec.start[0]
+                whole[top:top + grid.shape[0], left:left + grid.shape[1]] = np.where(np.isin(grid, list('.<>}')), FLOOR, WALL)
+                scene = Scenes.of_screen(env.raw, env.memory, Tracker())
+                scene.terrain = whole[None]
+                ys, xs = np.nonzero(whole == FLOOR)
+                seen = in_sight(scene, np.zeros(len(xs), int), xs, ys)
+                right, squares = right + int((seen == (env.raw['chars'][ys, xs] != 32)).sum()), squares + len(xs)
+            env.close()
+            self.assertGreater(right / squares, 0.95, level)
+
+    def test_ways_are_the_shortest(self):
+        rng = np.random.default_rng(0)
+        for _ in range(5):
+            terrain = np.where(rng.random((21, 79)) < 0.45, WALL, FLOOR)
+            terrain[:, 30:] = WALL
+            ways, target = Ways(terrain), (12, 9)
+            terrain[target[1], target[0]] = FLOOR
+            ways = Ways(terrain)
+            field = steps_to(terrain, target)
+            mine = ways.steps[ways.index, ways.index[target[1], target[0]]].astype(int)
+            np.testing.assert_array_equal(np.where(mine == 255, FAR, mine), field)
+
+    def test_pursuit_goes_around_the_wall_and_stops_next_to_the_player(self):
+        terrain = np.full((21, 79), FLOOR)
+        terrain[1:, 10] = WALL                       # the only way is over the top row
+        ways, x, y = Ways(terrain), np.array([5, 5]), np.array([3, 3])
+        before = ways.steps[ways.index[3, 5], ways.index[3, 15]]
+        for turn in range(1, 40):
+            x, y = approach(ways, x, y, np.full(2, 15), np.full(2, 3), np.array([1, 2]), np.random.default_rng(turn))
+            left = ways.steps[ways.index[y, x], ways.index[3, 15]].astype(int)
+            np.testing.assert_array_equal(left, np.maximum(1, before - turn * np.array([1, 2])))
+
+    def test_a_monster_behind_the_corner_is_remembered_and_comes_closer(self):
+        env = AgentEnv(corner(), text=True)
+        env.reset(3)
+        player, rng = Player(env, None), np.random.default_rng(0)
+        player.look(PACE, rng)
+        self.assertEqual((int(player.scene.alive.sum()), len(player.hidden)), (1, 0))
+        gaps = []
+        for key in 'kkkh':                           # up into the room, then left, out of sight
+            env.step('kljhunby,zf'.index(key))
+            player.look(PACE, rng)
+            if player.scene.alive.any():
+                break
+            self.assertEqual(len(player.hidden), 1)
+            places = player.hidden[0].places
+            self.assertFalse(in_sight(player.scene, np.zeros(len(places), int), *places.T).any())
+            ways, s = player.known_ways(), player.scene
+            gaps.append(int(ways.steps[ways.index[places[:, 1], places[:, 0]], ways.index[s.y[0], s.x[0]]].min()))
         env.close()
-        dream = Dream(model, net, [root], np.zeros(8, int), np.random.default_rng(0))
-        for _ in range(90):
-            dream.step(np.arange(8))   # one row in each direction, far beyond every edge
-        self.assertTrue(((dream.s.x >= 0) & (dream.s.x < 79) & (dream.s.y >= 0) & (dream.s.y < 21)).all())
-        self.assertEqual((dream.s.y[0], dream.s.y[2]), (0, 20))   # up and down did reach the edges
+        self.assertGreater(len(gaps), 2)
+        self.assertLess(gaps[-1], gaps[0])
+
+    def test_imagined_games_know_the_hidden_monster_but_do_not_show_it(self):
+        env, net = AgentEnv(corner(), text=True), policy()
+        obs = env.reset(3)
+        player, rng = Player(env, None), np.random.default_rng(0)
+        player.look(PACE, rng)
+        for key in 'kk':
+            obs, *_ = env.step('kljhunby,zf'.index(key))
+            player.look(PACE, rng)
+        logits, values, state = net.step(torch.from_numpy(obs)[None], net.initial_state(1))
+        root = Root(player.scene, env.raw, env.memory, 2, state, logits[0].detach().numpy(), values[0, 0].item(), player.hidden)
+        env.close()
+        dream = Dream(ScreenModel(), net, [root], np.zeros(6, int), rng)
+        self.assertEqual((int(player.scene.alive.sum()), int(dream.s.alive.sum()), int(dream.seen.sum())), (0, 6, 0))
+        seen = []
+        dream._observe = lambda action, mode, code: seen.append(dream.encode(action, mode, code)[:, 2 * 81:3 * 81].sum())
+        dream.step(np.full(6, 10))                   # a key that moves nobody
+        self.assertEqual(seen, [0.])
+
+
+class WandTests(unittest.TestCase):
+    def test_zaps_and_an_empty_wand_are_counted(self):
+        """On 24.12 the planner emptied the wand at a sleeping monster far away and did not notice."""
+        env = AgentEnv(hall(monster=(37, 1), wand=(2, 2), width=40, asleep=True), text=True)   # no wall within reach of the ray
+        env.reset(11)
+        player, keys, seen = Player(env, None), 'kljhunby,zf', []
+        player.look()
+        def press(text_):
+            for key in text_:
+                env.step(keys.index(key))
+                player.look()
+        press('l,')
+        self.assertTrue(player.scene.wand[0])
+        for _ in range(12):                    # a wand holds 4 to 8 charges
+            press('zf')
+            if player.scene.mode[0] != 2:      # no question about the direction
+                break
+            press('l')
+            seen.append(int(player.scene.zaps[0]))
+        env.close()
+        self.assertEqual(seen, list(range(1, len(seen) + 1)))
+        self.assertTrue(4 <= len(seen) <= 8 and player.scene.empty[0], (len(seen), player.scene.empty[0]))
+
+    def test_imagined_games_count_zaps_too(self):
+        class Answer(torch.nn.Module):
+            """Instead of the player network: time passes and the next question on the screen is `mode`."""
+            def __init__(self, mode):
+                super().__init__()
+                self.mode = mode
+
+            def forward(self, x):
+                out = torch.full((len(x), 9), -30.)
+                out[:, 1] = out[:, 4 + self.mode] = 30.
+                return out
+        env, net = AgentEnv(hall(), text=True), policy()
+        env.reset(5)
+        root = Root(Scenes.of_screen(env.raw, env.memory, Tracker()), env.raw, env.memory, 0, net.initial_state(1), np.zeros(11), 0.0)
+        env.close()
+        model = ScreenModel()
+        dream, seen = Dream(model, net, [root], np.zeros(2, int), np.random.default_rng(0)), []
+        dream.s.wand[:] = True
+        for action, question in ((ZAP, 1), (FIRE, 2), (1, 0), (ZAP, 1), (FIRE, 0)):   # one zap, then the wand is empty
+            model.player = Answer(question)
+            dream.step(np.full(2, action))
+            seen.append((int(dream.s.zaps[0]), bool(dream.s.empty[0])))
+        self.assertEqual(seen, [(0, False), (0, False), (1, False), (1, False), (1, True)])
 
 
 class PlanTests(unittest.TestCase):

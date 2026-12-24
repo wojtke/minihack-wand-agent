@@ -40,6 +40,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import fast_lstm
 from .features import layout
 from .ppo import ActorCritic, compute_gae, level_mix, load_model, make_envs, progress
 from .native import ALL_LEVELS as LEVELS
@@ -75,13 +76,7 @@ class MuZeroNet(nn.Module):
         """Real screens [T, N, D] in order -> e, h, c, each [T, N, ...] (after reading every screen)."""
         steps, n = obs.shape[:2]
         e = self.agent.body(obs.reshape(steps * n, -1)).reshape(steps, n, -1)
-        (h, c), hs, cs = state, [], []
-        for t in range(steps):
-            keep = (~first[t]).float().view(1, n, 1)
-            _, (h, c) = self.agent.lstm(e[t:t + 1], (h * keep, c * keep))
-            hs.append(h[0])
-            cs.append(c[0])
-        return e, torch.stack(hs), torch.stack(cs)
+        return e, *fast_lstm.run(self.agent.lstm, e, state, first)
 
     def predict(self, h):
         return self.agent.actor(h), self.agent.critic(h)[..., 0]

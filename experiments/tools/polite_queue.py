@@ -33,6 +33,7 @@ from pathlib import Path
 
 SAMPLE = 5          # seconds per processor measurement
 SETTLE = 60         # seconds to wait after a start or a change before the next one
+PATIENCE = 30       # seconds a job may take to save its work when the queue is stopped
 
 
 def output(*command):
@@ -178,6 +179,12 @@ class Queue:
                 for name in list(self.running):   # stopping the queue stops its jobs: training saves its policy on
                     self.signal(name, signal.SIGINT)   # this signal, and paused jobs must wake up to end
                     self.signal(name, signal.SIGCONT)
+                end = time.monotonic() + PATIENCE
+                while any(p.poll() is None for p in self.running.values()) and time.monotonic() < end:
+                    time.sleep(0.1)
+                for name in [n for n, p in self.running.items() if p.poll() is None]:
+                    self.log(f'{name} did not stop, ending it')
+                    self.signal(name, signal.SIGTERM)
             self.log('queue stopped' + (f', left running: {list(self.running)}' if self.leave_jobs else ''))
 
 
@@ -197,6 +204,8 @@ def main():
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # A shell starts background programs with Ctrl-C ignored, and jobs would inherit that and never stop.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGUSR1, leave)
     queue.run()
 

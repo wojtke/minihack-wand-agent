@@ -11,7 +11,8 @@ estimate (critic) of the last imagined screen. This is the rollout algorithm of 
 (chapter 8.10) with plans instead of single actions.
 
 Where the imagined games come from:
-    a learned model of the screen (screen_model.py): the planner proper;
+    a learned model of the screen (screen_model.py): the planner proper. It remembers monsters that went
+           out of sight (Hidden); without that it feels safe behind every corner;
     real:  copies of the real game with new dice. They know the hidden part of the map and the true
            rules, so they are the ceiling for any model, not a fair player;
     rule:  no imagination: walk to the wand, and to the stairs after the kill, else the agent;
@@ -27,9 +28,10 @@ import time
 import numpy as np
 import torch
 
-from .features import layout
-from .screen_model import (FIRE, FLOOR, MOVES, NO_PROMPT, PICKUP, UNKNOWN, ZAP, H, W, Dream, Root, Scenes, ScreenModel,
-                           Tracker, monsters_in_view)
+from .features import PublicMemory, layout
+from .native import text
+from .screen_model import (FIRE, FLOOR, MOVES, NO_PROMPT, NO_WAY, PICKUP, UNKNOWN, ZAP, H, W, Dream, Root, Scenes, ScreenModel,
+                           Tracker, Ways, approach, in_sight, monsters_in_view)
 
 FAR = 9999
 AGENT, WALK, STEP, SHOT = range(4)
@@ -159,7 +161,9 @@ class RealCopy:
         if done:
             self.over[0], self.weight[0] = True, 0.
             return np.array([reward])
-        self.tracker.update(monsters_in_view(self.env.raw), int(self.env.raw['blstats'][20]) > before)
+        passed = int(self.env.raw['blstats'][20]) > before
+        self.tracker.use(self.env.memory, PublicMemory.mode(self.env.raw), passed)
+        self.tracker.update(monsters_in_view(self.env.raw), passed)
         with torch.inference_mode():
             logits, values, self.state = self.policy.step(torch.from_numpy(obs)[None], self.state)
         self.logits, self.values = logits.numpy(), values[:, 0].numpy()
@@ -167,20 +171,85 @@ class RealCopy:
         return np.array([reward])
 
 
+class Hidden:
+    """A monster that went out of sight alive: a few guesses of where it is now.
+
+    Every turn each guess comes closer to the player on the shortest known way. A guess on a square that the
+    player sees is wrong; it starts again on any square out of sight that the monster can have reached. So a
+    monster that should be here by now, but is not, is believed to have stayed somewhere, not to wait behind
+    the corner (in the agent's games: 1.2 squares per turn in the first 10 turns out of sight, 0.5 after 20)."""
+    GUESSES, MEMORY = 8, 40    # per monster; turns until it is forgotten
+
+    def __init__(self, place, still):
+        self.last = place      # where it was seen last
+        self.places, self.still, self.turns = np.array([place] * self.GUESSES), max(1, still), 0
+
+    def turn(self, scene, ways, pace, rng):
+        """A turn has passed and the monster is not on the screen. Returns False when it can be nowhere."""
+        self.turns += 1
+        n = np.zeros(self.GUESSES, int)
+        squares = (rng.random(self.GUESSES)[:, None] > np.cumsum(pace[self.still])).sum(1)
+        x, y = approach(ways, *self.places.T, n + scene.x[0], n + scene.y[0], squares, rng)
+        wrong = np.nonzero(in_sight(scene, n, x, y))[0]
+        if len(wrong):
+            dark = ~in_sight(scene, np.zeros(len(ways.x), int), ways.x, ways.y)
+            far = ways.steps[ways.index[self.last[1], self.last[0]], :len(ways.x)]
+            near = np.nonzero(dark & (far <= 1.25 * self.turns + 1))[0]
+            if not len(near):
+                near = np.nonzero(dark & (far == far[dark].min(initial=NO_WAY)) & (far < NO_WAY))[0]
+            if not len(near):
+                return False
+            pick = near[rng.integers(len(near), size=len(wrong))]
+            x[wrong], y[wrong] = ways.x[pick], ways.y[pick]
+        self.places = np.stack([x, y], 1)
+        return self.turns <= self.MEMORY
+
+    def distance(self, x, y):
+        return int(np.abs(self.places - (x, y)).max(1).min())
+
+
 class Player:
     """One real game and what the planner remembers about it."""
 
     def __init__(self, env, state):
         self.env, self.state, self.tracker = env, state, Tracker()
-        self.time = self.execution = self.known = self.goal = None
+        self.time = self.execution = self.known = self.goal = self.ways = self.terrain = None
+        self.hidden = []
         self.age = 0   # moves since the last decision
 
-    def look(self):
+    def look(self, pace=None, rng=None):
+        """Read the screen. With pace (ScreenModel.pace) also follow the monsters that are out of sight."""
         raw = self.env.raw
         now = int(raw['blstats'][20])
-        self.tracker.update(monsters_in_view(raw), self.time is not None and now > self.time)
+        passed = self.time is not None and now > self.time
+        before = dict(zip(self.tracker.monsters, self.tracker.codes(self.tracker.monsters)))
+        places = monsters_in_view(raw)
+        if self.time is not None:
+            self.tracker.use(self.env.memory, PublicMemory.mode(raw), passed)
+        match = self.tracker.update(places, passed)
         self.time = now
         self.scene = Scenes.of_screen(raw, self.env.memory, self.tracker)
+        if pace is None or not passed:
+            return
+        for place in set(places) - set(match.values()):   # a monster that comes into view is one that we had lost
+            near = [h.distance(*place) for h in self.hidden]
+            if near and min(near) <= 6:
+                del self.hidden[int(np.argmin(near))]
+        if 'kill' not in text(raw['message']):
+            self.hidden += [Hidden(place, still) for place, still in before.items() if place not in match]
+        if self.hidden:
+            self.hidden = [h for h in self.hidden if h.turn(self.scene, self.known_ways(), pace, rng)]
+
+    def known_ways(self):
+        if self.ways is None or not np.array_equal(self.terrain, self.scene.terrain[0]):
+            self.terrain = self.scene.terrain[0]
+            self.ways = Ways(self.terrain)
+        return self.ways
+
+    def threat(self):
+        """A monster in view, or one out of sight that may be here soon."""
+        s = self.scene
+        return bool(s.alive.any()) or any(h.distance(int(s.x[0]), int(s.y[0])) <= 10 for h in self.hidden)
 
     def walking(self):
         return self.execution is not None and bool(self.execution.busy[0]) and self.execution.kind[0] == WALK
@@ -194,13 +263,14 @@ class PlanningAgent:
     gives it the screen); play() plays many games side by side, which is much faster: their imagined games
     share one batch."""
 
-    def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, gamma=0.99,
+    def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, gamma=0.99,
                  parallel=2, width=8, seed=0):
         if policy.meta['n_actions'] != 11:
             raise ValueError('Planning needs an agent with the 11 native inputs')
         self.policy, self.source = policy, source   # source: a ScreenModel, 'real', 'rule' or 'none'
+        self.pace = source.pace.numpy() if isinstance(source, ScreenModel) else None
         self.copies, self.horizon, self.every = copies, horizon, every
-        self.squares, self.margin, self.gamma, self.parallel, self.width = squares, margin, gamma, parallel, width
+        self.squares, self.margin, self.doubt, self.gamma, self.parallel, self.width = squares, margin, doubt, gamma, parallel, width
         self.macro = False
         self.on_item, self.text = layout(policy.meta['obs_dim'])
         self.rng = np.random.default_rng(seed)
@@ -257,10 +327,10 @@ class PlanningAgent:
         thinking, own = [], []
         for i, p in enumerate(players):
             p.state = None if state is None else tuple(v[:, i:i + 1] for v in state)
-            p.look()
+            p.look(self.pace, self.rng)
             own.append(choose(logits[i:i + 1], p.env.memory.visits[p.scene.y, p.scene.x], self.rng))
             if self.source != 'none' and self._time_to_think(p):
-                p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits[i], values[i])
+                p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits[i], values[i], p.hidden)
                 thinking.append(p)
         self.totals['moves'] += len(players)
         if thinking:
@@ -277,14 +347,14 @@ class PlanningAgent:
         return actions
 
     def _time_to_think(self, p):
-        """With a monster in view before every move; otherwise when something new is on screen, the plan is
-        finished, or every few moves."""
+        """With a monster in view or close before every move; otherwise when something new is on screen, the plan
+        is finished, or every few moves."""
         s = p.scene
         known = (int(s.alive.sum()), int(s.present.sum()), int(s.exits.sum()), bool(s.wand[0]))
         new, p.known = known != p.known, known
         if s.mode[0] != NO_PROMPT or p.shooting():
             return False
-        if self.source == 'rule' or new or s.alive.any() or p.age >= self.every:
+        if self.source == 'rule' or new or p.threat() or p.age >= self.every:
             return True
         return p.goal is not None and not p.execution.busy[0]
 
@@ -337,7 +407,7 @@ class PlanningAgent:
             targets.append(p.goal)   # what we are doing now
         out = [Plan(AGENT)]
         out += [Plan(WALK, t, steps_to(terrain, t)) for t in dict.fromkeys(targets) if t not in monsters]
-        if monsters:
+        if p.threat():
             for key, (dx, dy) in enumerate(MOVES):
                 if reach[min(max(y + dy, 0), H - 1), min(max(x + dx, 0), W - 1)] == 1 and (x + dx, y + dy) not in monsters:
                     out.append(Plan(STEP, key=key))
@@ -349,24 +419,30 @@ class PlanningAgent:
         """The best plan of every player."""
         if self.source == 'rule':
             return [self.rule(p) for p in players]
-        plans, rows, start, slices = [], [], [], []
+        plans, rows, start, slices, dice = [], [], [], [], []
         for i, p in enumerate(players):
             mine = self.plans(p)
-            copies = self.copies if p.scene.alive.any() else max(1, self.copies // 2)   # little is random without a monster
+            copies = self.copies if p.threat() else max(1, self.copies // 2)   # little is random without a monster
             slices.append((len(plans), len(mine), len(rows), copies))
             rows += [len(plans) + j for j in range(len(mine)) for _ in range(copies)]
             start += [i] * (len(mine) * copies)
+            dice += [i * self.copies + k for _ in mine for k in range(copies)]   # copy k of every plan has the same luck
             plans += mine
         rows, start = np.array(rows), np.array(start)
         if self.source == 'real':
             scores = self._real(players, plans, rows, start)
         else:
-            game = Dream(self.source, self.policy, [p.root for p in players], start, self.rng)
+            game = Dream(self.source, self.policy, [p.root for p in players], start, self.rng, dice)
             scores = imagine(game, plans, rows, self.horizon, self.gamma, self.rng)
         self.totals['imagined'] += len(rows)
         best = []
         for p, (first, count, row, copies) in zip(players, slices):
-            average = scores[row:row + count * copies].reshape(count, copies).mean(1)
+            each = scores[row:row + count * copies].reshape(count, copies)
+            # Leave the agent's plan (the first) only for a clear gain: better by the margin and by `doubt`
+            # standard errors of the difference under the same dice.
+            gain = each - each[0]
+            doubt = self.doubt * gain.std(1) / np.sqrt(max(1, copies - 1))
+            average = each.mean(1) - doubt
             average[0] += self.margin
             p.scores = list(zip(plans[first:first + count], average))   # for the viewer and the tests
             best.append(plans[first + int(average.argmax())])
@@ -405,7 +481,7 @@ class PlanningAgent:
 def parse(spec):
     """'plan:agent=...,model=...,copies=4' -> settings; model: a file, 'real', 'rule' or 'none'."""
     settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(',') if item)
-    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, parallel=int, width=int, seed=int)
+    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, parallel=int, width=int, seed=int)
     unknown = set(settings) - set(kinds)
     if unknown or 'agent' not in settings:
         raise ValueError(f'Planning needs agent=...; unknown settings: {sorted(unknown)}')
