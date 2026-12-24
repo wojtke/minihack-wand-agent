@@ -405,15 +405,16 @@ def sil_update(model, optimizer, sil, c, rng):
     return result
 
 
+def env_options(c):
+    """AgentEnv settings of a training configuration."""
+    names = ('visit_bonus', 'bonus_cap', 'wand_bonus', 'death_penalty', 'align_bonus', 'gamma', 'macro', 'on_item', 'text',
+             'frozen_penalty', 'kill_bonus', 'drop_penalty', 'waste_penalty', 'mirror_maps', 'map_pool', 'map_count')
+    return {name: c[name] for name in names}
+
+
 def make_envs(c):
     if c['env'] == 'wod':
-        return VectorEnv(c['games'], seed=c.get('env_seed', c['seed']), visit_bonus=c['visit_bonus'], bonus_cap=c['bonus_cap'],
-                         wand_bonus=c['wand_bonus'], death_penalty=c['death_penalty'],
-                         align_bonus=c['align_bonus'], gamma=c['gamma'], macro=c['macro'],
-                         on_item=c['on_item'], text=c['text'], frozen_penalty=c['frozen_penalty'],
-                         kill_bonus=c['kill_bonus'], drop_penalty=c['drop_penalty'],
-                         waste_penalty=c['waste_penalty'], mirror_maps=c['mirror_maps'],
-                         map_pool=c['map_pool'], map_count=c['map_count'], workers=c['env_workers'])
+        return VectorEnv(c['games'], seed=c.get('env_seed', c['seed']), workers=c['env_workers'], **env_options(c))
     if c['env'] == 'memory':
         return MemoryCue(c['num_envs'], seed=c['seed'], delay=c['delay'])
     return GymVector(c['env'], c['num_envs'], seed=c['seed'])

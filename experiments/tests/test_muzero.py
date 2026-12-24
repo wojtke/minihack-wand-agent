@@ -1,0 +1,153 @@
+"""MuZero: the search on games with known answers, the numpy copy of the network, and learning."""
+# // START GENAI — Claude, 24.12.2026
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from wand_agent.agents import load_agent
+from wand_agent.muzero import (DEFAULTS, Fast, MuZeroAgent, MuZeroNet, completed, draw, load, losses, save, search, train,
+                               visit_plan)
+from wand_agent.ppo import DEFAULTS as TASK
+from wand_agent.ppo import ActorCritic
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class KnownGame:
+    """A perfect model of a tiny game, in the interface of Fast.imagine: position e in a corridor 0..4, inputs
+    0 = left, 1 = right, 2 = stay. Reaching 4 pays 1 and ends the game; reaching 0 pays -1 and ends it.
+    The policy and the value it returns know nothing (all equal, 0), so only the search can find the way."""
+
+    def imagine(self, e, h, c, action):
+        place = e[:, 0] + np.array([-1, 1, 0])[action]
+        reward = np.where(place == 4, 1.0, np.where(place == 0, -1.0, 0.0))
+        over = (place == 4) | (place == 0)
+        n = len(place)
+        return (place[:, None], h, c), reward, 1.0 - over, np.zeros((n, 3)), np.zeros(n)
+
+
+def small_net(seed=0, obs_dim=6, actions=4):
+    torch.manual_seed(seed)
+    return MuZeroNet(ActorCritic(obs_dim, actions, (16, 16), 'relu', True, 8, 2), 32)
+
+
+class SearchTests(unittest.TestCase):
+    def look(self, place, simulations, **options):
+        start = np.array(place, float)[:, None]
+        n = len(place)
+        blank = np.zeros((n, 1))
+        return search(KnownGame(), (start, blank, blank), np.zeros((n, 3)), np.zeros(n), simulations,
+                      np.random.default_rng(0), noise=0.0, **options)
+
+    def test_visit_plan_is_sequential_halving(self):
+        self.assertEqual(visit_plan(4, 8), [0, 0, 0, 0, 1, 1, 2, 2])
+        self.assertEqual(visit_plan(1, 3), [0, 1, 2])
+        self.assertEqual(len(visit_plan(8, 16)), 16)
+
+    def test_finds_rewards_one_and_three_steps_ahead(self):
+        action, policy, value = self.look([3, 1, 2], 60)
+        self.assertEqual(action[0], 1)          # one step from the prize
+        self.assertNotEqual(action[1], 0)       # one step from the loss
+        self.assertEqual(action[2], 1)          # two steps from both: right is better
+        np.testing.assert_allclose(policy.sum(1), 1)
+        self.assertEqual(policy[0].argmax(), 1)   # staying first also reaches the prize, only later
+        self.assertLess(policy[0, 0], 0.1)
+        self.assertGreater(value[0], value[1])
+
+    def test_no_simulations_returns_the_policy(self):
+        logits = np.log([[0.2, 0.5, 0.3]])
+        action, policy, value = search(None, (np.zeros((1, 1)),) * 3, logits, np.array([0.7]), 0, None, noise=0.0)
+        self.assertEqual(action[0], 1)
+        np.testing.assert_allclose(policy, [[0.2, 0.5, 0.3]])
+        self.assertEqual(value[0], 0.7)
+
+    def test_games_in_a_batch_do_not_influence_each_other(self):
+        together = self.look([3, 1, 2, 3], 16)
+        for i, place in enumerate([3, 1, 2, 3]):
+            alone = self.look([place], 16)
+            for a, b in zip(together, alone):
+                np.testing.assert_allclose(a[i], b[0])
+
+    def test_inputs_never_tried_get_a_mixed_value(self):
+        q = completed(np.array([[1.0, 0.0]]), np.array([[3, 0]]), np.array([[0.5, 0.5]]), np.array([0.2]))
+        np.testing.assert_allclose(q, [[1.0, (0.2 + 3 * 1.0) / 4]])
+
+
+class NetworkTests(unittest.TestCase):
+    def test_numpy_copy_equals_the_network(self):
+        net, rng = small_net(), np.random.default_rng(0)
+        fast = Fast(net)
+        obs, h, c = (rng.normal(size=(5, d)).astype(np.float32) for d in (6, 8, 8))
+        state, logits, value = fast.observe(obs, h, c)
+        action = rng.integers(4, size=5)
+        after, reward, on, logits2, value2 = fast.imagine(*state, action)
+        with torch.no_grad():
+            t = torch.from_numpy
+            e, hs, cs = net.observe(t(obs)[None], (t(h)[None], t(c)[None]), torch.zeros(1, 5, dtype=torch.bool))
+            z, v = net.predict(hs[0])
+            e2, h2, c2, r2, end = net.imagine(e[0], hs[0], cs[0], t(action))
+            z2, v2 = net.predict(h2)
+        for a, b in ((state[0], e[0]), (state[1], hs[0]), (state[2], cs[0]), (logits, z), (value, v), (after[0], e2),
+                     (after[1], h2), (after[2], c2), (reward, r2), (on, torch.sigmoid(-end)), (logits2, z2), (value2, v2)):
+            np.testing.assert_allclose(a, b.numpy(), atol=2e-5)
+
+    def test_checkpoint_round_trip_and_agent_without_search_plays_like_ppo(self):
+        torch.manual_seed(0)
+        from wand_agent.agents import PPOAgent
+        from wand_agent.features import obs_dim
+        net = MuZeroNet(ActorCritic(obs_dim(text=True), 11, (16, 16), 'relu', True, 8, 2), 32)
+        with tempfile.TemporaryDirectory() as folder:
+            save(net, Path(folder, 'm.npz'))
+            again = load(Path(folder, 'm.npz'))
+            self.assertIsInstance(load_agent(Path(folder, 'm.npz')), MuZeroAgent)
+        for a, b in zip(net.state_dict().values(), again.state_dict().values()):
+            torch.testing.assert_close(a, b)
+        plain, ppo = MuZeroAgent(again, simulations=0), PPOAgent(net.agent)
+        self.assertTrue(plain.text)
+        rng = np.random.default_rng(0)
+        for _ in range(20):
+            obs = rng.normal(size=obs_dim(text=True)).astype(np.float32)
+            self.assertEqual(plain.act(obs), ppo.act(obs))
+
+
+class LearningTests(unittest.TestCase):
+    def test_model_learns_rewards_and_the_end_of_the_game(self):
+        """A made-up game: input 2 pays 1, input 3 ends the game."""
+        rng = np.random.default_rng(0)
+        net = small_net()
+        steps, n = 32, 8
+        t = torch.from_numpy
+        actions = rng.integers(4, size=(steps, n))
+        ends = actions == 3
+        roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=t(np.vstack([np.ones((1, n), bool), ends[:-1]])),
+                    actions=t(actions), rewards=t((actions == 2).astype(np.float32)), ends=t(ends),
+                    policy=torch.full((steps, n, 4), 0.25), returns=torch.zeros(steps, n),
+                    state=(torch.zeros(n, 8), torch.zeros(n, 8)))
+        optimizer = torch.optim.Adam(net.parameters(), 3e-3)
+        c = dict(unroll=4, unroll_share=1.0, rng=rng)
+        first = {k: float(v) for k, v in losses(net, draw([roll], n, rng), c).items()}
+        for _ in range(150):
+            out = losses(net, draw([roll], n, rng), c)
+            optimizer.zero_grad()
+            sum(out.values()).backward()
+            optimizer.step()
+        self.assertLess(float(out['reward']), 0.2 * first['reward'])
+        self.assertLess(float(out['end']), 0.2 * first['end'])
+
+    def test_short_run_on_the_memory_task(self):
+        with tempfile.TemporaryDirectory() as folder:
+            c = {**TASK, **json.loads((ROOT / 'configs' / 'ppo-memory.json').read_text()), **DEFAULTS}
+            c.update(lstm=16, steps=2000, num_steps=16, columns=4, updates=2, simulations=4, seed=0, width=32)
+            train(c, Path(folder))
+            summary = json.loads(Path(folder, 'summary.json').read_text())
+            self.assertEqual(summary['status'], 'finished')
+            self.assertTrue(Path(folder, 'latest.npz').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
+# // END GENAI

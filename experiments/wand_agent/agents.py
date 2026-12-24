@@ -86,8 +86,9 @@ class PPOAgent:
 
 
 def load_agent(spec, seed=0, sample=False):
-    """'random', 'oracle[:key=value,...]' or a checkpoint path. Checkpoints without a
-    'kind' entry are DQN.
+    """'random', 'oracle[:key=value,...]', 'plan:agent=...[,key=value]' (planning.py),
+    'search:model=...[,simulations=N]' (muzero.py) or a checkpoint path. Checkpoints without
+    a 'kind' entry are DQN.
 
     The oracle (solvability.Oracle) reads the true level state, so it is for analysis
     and replays only, e.g. 'oracle:risky=1,jitter=0.15,detours=1,seed=381'.
@@ -98,6 +99,14 @@ def load_agent(spec, seed=0, sample=False):
     if spec == 'oracle' or spec.startswith('oracle:'):
         from .solvability import Oracle
         return Oracle(**parse_oracle(spec))
+    if spec.startswith('plan:'):
+        from .planning import load
+        return load(spec, seed)
+    if spec.startswith('search:'):
+        from .muzero import MuZeroAgent, load
+        settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(','))
+        kinds = dict(simulations=int, considered=int, trust=float)
+        return MuZeroAgent(load(settings.pop('model')), **{k: kinds[k](v) for k, v in settings.items()})
     path = Path(spec)
     with np.load(path, allow_pickle=False) as data:
         kind = str(data['kind']) if 'kind' in data.files else 'dqn'
@@ -106,6 +115,9 @@ def load_agent(spec, seed=0, sample=False):
     if kind == 'ppo':
         from .ppo import load_model
         return PPOAgent(load_model(path), sample=sample, seed=seed)
+    if kind == 'muzero':
+        from .muzero import MuZeroAgent, load
+        return MuZeroAgent(load(path))
     raise ValueError(f'Unknown checkpoint kind {kind!r} in {path}')
 
 

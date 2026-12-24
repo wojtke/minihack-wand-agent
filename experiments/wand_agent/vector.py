@@ -168,7 +168,8 @@ class VectorEnv:
             rows = [game.reset() for game in self.games]
         return np.stack(rows)
 
-    def step(self, actions):
+    def send(self, actions):
+        """Start one step in every game; receive() returns its results. Between the two the caller can do other work."""
         actions = [int(a) for a in actions]
         if len(actions) != self.num_envs:
             raise ValueError(f'Expected {self.num_envs} actions, got {len(actions)}')
@@ -177,12 +178,18 @@ class VectorEnv:
             for pipe, group in zip(self.pipes, self.groups):
                 pipe.send(('step', actions[start:start + len(group)]))
                 start += len(group)
-            results = [result for pipe in self.pipes for result in pipe.recv()]
         else:
-            results = [game.step(action) for game, action in zip(self.games, actions)]
+            self.results = [game.step(action) for game, action in zip(self.games, actions)]
+
+    def receive(self):
+        results = [result for pipe in self.pipes for result in pipe.recv()] if self.processes else self.results
         obs, rewards, dones, infos = zip(*results)
         return (np.stack(obs), np.asarray(rewards, np.float32),
                 np.asarray(dones, bool), list(infos))
+
+    def step(self, actions):
+        self.send(actions)
+        return self.receive()
 
     def close(self):
         if self.closed:

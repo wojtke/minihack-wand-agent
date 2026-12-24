@@ -117,6 +117,20 @@ class AgentInterfaceTests(unittest.TestCase):
         self.assertEqual([a.act(obs) for _ in range(50)], [b.act(obs) for _ in range(50)])
 
 
+class SendReceiveTests(unittest.TestCase):
+    def test_send_and_receive_equal_step(self):
+        """Work between send() and receive() must not change the games, in processes or without them."""
+        rng = np.random.default_rng(0)
+        keys = rng.integers(11, size=(40, 2))
+        with VectorEnv(('Easy', 'Medium'), seed=5, workers=2) as a, VectorEnv(('Easy', 'Medium'), seed=5, processes=False) as b:
+            np.testing.assert_array_equal(a.reset(), b.reset())
+            for row in keys:
+                a.send(row)
+                b.send(row)
+                for x, y in zip(a.receive(), b.receive()):
+                    np.testing.assert_array_equal(x, y)
+
+
 if __name__ == '__main__': unittest.main()
 
 

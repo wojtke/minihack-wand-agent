@@ -1,7 +1,11 @@
 """Native-reward evaluation on a separate, explicit seed range.
 
-Works for any agent from agents.load_agent: a checkpoint path or 'random'.
+Works for any agent from agents.load_agent: a checkpoint path, 'random', a planner
+('plan:agent=...,model=...') or MuZero with other settings ('search:model=...,simulations=64').
 Levels are evaluated in parallel processes; results do not depend on --workers.
+
+Levels from files (MiniHack des-files, e.g. a test set):
+    python -m wand_agent.evaluate --model runs/x/latest.npz --level-files tests/*.des --horizon 400 --games 20 --out runs/test.json
 """
 import argparse
 import hashlib
@@ -14,7 +18,7 @@ import torch
 
 from .agents import load_agent
 from .env import AgentEnv
-from .native import ALL_LEVELS, LEVELS
+from .native import ALL_LEVELS, LEVELS, MAP_LEVEL_NAMES
 
 
 def wilson(wins, games):
@@ -24,8 +28,16 @@ def wilson(wins, games):
     return [max(0., center-margin), min(1., center+margin)]
 
 
+def level_name(name):
+    if name.partition(':')[0] not in (MAP_LEVEL_NAMES if ':' in name else ALL_LEVELS):
+        raise argparse.ArgumentTypeError(f'unknown level {name!r}; choose from {", ".join(ALL_LEVELS)}')
+    return name
+
+
 def play_games(agent, level, seeds):
     """Play one game per seed with native reward only; return per-game metrics."""
+    if hasattr(agent, 'play'):   # a planner plays several games side by side
+        return agent.play(level, seeds)
     env = AgentEnv(level, macro=agent.macro, on_item=agent.on_item, text=getattr(agent, 'text', False))
     rows = []
     try:
@@ -48,7 +60,8 @@ def evaluate_level(args):
     agent = load_agent(model, seed=seed_start, sample=sample)
     rows = play_games(agent, level, range(seed_start, seed_start+games))
     wins = sum(row['success'] for row in rows)
-    return level, dict(games=games, wins=wins, success_rate=wins/games,
+    extra = dict(planner=agent.totals) if hasattr(agent, 'totals') else {}
+    return level if isinstance(level, str) else level.name, dict(extra, games=games, wins=wins, success_rate=wins/games,
                        wilson_95=wilson(wins, games),
                        native_mean_return=sum(row['native_return'] for row in rows)/games,
                        mean_steps=sum(row['steps'] for row in rows)/games, episodes=rows)
@@ -59,8 +72,11 @@ def main():
     p.add_argument('--model', default='checkpoints/shared-best.npz', help="Checkpoint path or 'random'")
     p.add_argument('--games', type=int, default=100)
     p.add_argument('--seed-start', type=int, default=100_000_000)
-    p.add_argument('--levels', nargs='+', choices=ALL_LEVELS, default=list(LEVELS),
-                   help='Original levels and/or generated map levels (maps.MAP_LEVELS)')
+    p.add_argument('--levels', nargs='+', type=level_name, default=list(LEVELS),
+                   help="Original levels and/or generated map levels (maps.MAP_LEVELS), also with other knobs: 'Arena:race=0'")
+    p.add_argument('--level-files', nargs='+', type=Path, help='MiniHack des-files to play instead of --levels')
+    p.add_argument('--horizon', type=int, default=1000, help='Action limit on --level-files')
+    p.add_argument('--autopickup', action='store_true', help='--level-files: pick objects up by walking onto them')
     p.add_argument('--workers', type=int, default=len(LEVELS), help='Levels evaluated at once')
     p.add_argument('--sample', action='store_true', help='PPO: draw actions from the policy instead of the most likely one')
     p.add_argument('--out', type=Path, default=Path('runs/evaluation.json'))
@@ -71,9 +87,18 @@ def main():
     if a.out.exists(): p.error('Output already exists; choose a new --out')
     report = dict(model=a.model, games_per_level=a.games, seed_start=a.seed_start, bonus=0,
                   policy='sample' if a.sample else 'greedy', levels={})
-    if a.model != 'random':
-        report['checkpoint_sha256'] = hashlib.sha256(Path(a.model).read_bytes()).hexdigest()
-    jobs = [(a.model, level, a.seed_start, a.games, a.sample) for level in a.levels]
+    files = [Path(part.split('=')[-1]) for part in a.model.partition(':')[2].split(',')] if ':' in a.model else [Path(a.model)]
+    hashes = {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files if f.is_file()}
+    if len(files) == 1 and hashes:
+        report['checkpoint_sha256'] = next(iter(hashes.values()))
+    elif hashes:
+        report['checkpoints_sha256'] = hashes
+    levels = a.levels
+    if a.level_files:
+        from .maps import LevelFile
+        levels = [LevelFile(str(f), a.horizon, a.autopickup) for f in a.level_files]
+        if len({level.name for level in levels}) < len(levels): p.error('Level files need different names')
+    jobs = [(a.model, level, a.seed_start, a.games, a.sample) for level in levels]
     with mp.get_context('spawn').Pool(min(a.workers, len(jobs))) as pool:
         for level, result in pool.imap(evaluate_level, jobs):
             report['levels'][level] = result

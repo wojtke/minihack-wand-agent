@@ -79,7 +79,7 @@ class AgentEnv:
         self.frozen_penalty = frozen_penalty
         self.kill_bonus, self.drop_penalty, self.waste_penalty = kill_bonus, drop_penalty, waste_penalty
         self.obs_dim = PublicMemory(on_item, text).dim
-        self.map_level = isinstance(level, str) and level in MAP_LEVEL_NAMES
+        self.map_level = isinstance(level, str) and level.partition(':')[0] in MAP_LEVEL_NAMES
         self.mirror_maps = mirror_maps   # generated levels: flip maps at random (training ablation)
         self.spec = None
         self.map_pool, self.map_count, self.pools = map_pool, map_count, {}

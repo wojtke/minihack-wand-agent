@@ -12,6 +12,7 @@ Terrain characters: ' ' solid stone (WALLIFY draws walls next to floor), '.' flo
 from collections import deque
 from contextlib import chdir
 from dataclasses import dataclass, field
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -60,6 +61,26 @@ class MapSpec:
         return des + 'WALLIFY\n'
 
 
+@dataclass
+class LevelFile:
+    """A level written by somebody else, as a MiniHack des-file (the level must be called "mylevel").
+
+    The file fixes the map; the game seed decides everything the file leaves to chance and the dice."""
+    path: str
+    horizon: int = 1000
+    autopickup: bool = False   # MiniHack's default for own levels; the built-in Easy level uses True
+
+    @property
+    def name(self):
+        return Path(self.path).stem
+
+    def to_des(self):
+        text = Path(self.path).read_text()
+        if '"mylevel"' not in text:
+            raise ValueError(f'{self.path}: MiniHack only loads a level called "mylevel" (first line: MAZE: "mylevel", ...)')
+        return text
+
+
 def monster_symbol(name):
     return {'minotaur': 'H', 'ogre': 'O', 'soldier ant': 'a', 'owlbear': 'Y'}[name]
 
@@ -71,7 +92,7 @@ def make_env(spec, pixels=False):
         # leave NLE's internal limit at MiniHack's default of 250.
         from minihack import MiniHackSkill
         return MiniHackEnv(MiniHackSkill(des_file=spec.to_des(), actions=ACTIONS, observation_keys=keys,
-                                         max_episode_steps=spec.horizon))
+                                         max_episode_steps=spec.horizon, autopickup=getattr(spec, 'autopickup', False)))
 
 
 # --- helpers -----------------------------------------------------------------------------
@@ -457,11 +478,19 @@ MAP_LEVELS = {
 MAP_HORIZON = 400
 
 
+def level_knobs(level):
+    """(family, knobs) of a level name; knobs can be changed after a colon: 'Arena:race=0,pillars=0.1'."""
+    name, _, changes = level.partition(':')
+    family, knobs = MAP_LEVELS[name]
+    return family, {**knobs, **{k: float(v) if '.' in v or k == 'race' else int(v)
+                                for k, v in (item.split('=') for item in changes.split(',') if item)}}
+
+
 def map_for(level, seed, mirror=True):
     """The map of a level for a game seed. A seed for which the generator finds no valid map
     (rare) falls back to derived seeds, so every game seed still gives one fixed map.
     mirror=False: the same map as built, never flipped (see generate)."""
-    family, knobs = MAP_LEVELS[level]
+    family, knobs = level_knobs(level)
     return generate(family, seed, mirror, **knobs)
 
 
