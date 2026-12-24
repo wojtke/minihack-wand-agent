@@ -12,7 +12,9 @@ estimate (critic) of the last imagined screen. This is the rollout algorithm of 
 
 Where the imagined games come from:
     a learned model of the screen (screen_model.py): the planner proper. It remembers monsters that went
-           out of sight (Hidden); without that it feels safe behind every corner;
+           out of sight (Hidden); without that it feels safe behind every corner. While the wand (later the
+           stairs) has not been found, every imagined game hides it in another likely place (Guesses);
+           without that no imagined game finds anything new and exploring looks useless;
     real:  copies of the real game with new dice. They know the hidden part of the map and the true
            rules, so they are the ceiling for any model, not a fair player;
     rule:  no imagination: walk to the wand, and to the stairs after the kill, else the agent;
@@ -30,32 +32,12 @@ import torch
 
 from .features import PublicMemory, layout
 from .native import text
-from .screen_model import (FIRE, FLOOR, MOVES, NO_PROMPT, NO_WAY, PICKUP, ZAP, H, W, Dream, Root, Scenes, ScreenModel,
-                           Tracker, Ways, approach, edge_of_known, in_sight, monsters_in_view)
+from .screen_model import (FAR, FIRE, MOVES, NO_PROMPT, NO_WAY, PICKUP, STAIRS, WAND, ZAP, H, W, Dream, Guesses, Places, Root,
+                           Scenes, ScreenModel, Tracker, Ways, approach, edge_of_known, follow, in_sight, look_around,
+                           monsters_in_view, steps_to)
 
-FAR = 9999
 AGENT, WALK, STEP, SHOT = range(4)
 KINDS = ('agent', 'walk', 'step', 'zap')
-
-
-def steps_to(terrain, target):
-    """[21, 79] steps from every seen square to the target, 8 directions, floor only (FAR: no way)."""
-    wide = W + 2
-    ground = np.full((H + 2, wide), False)
-    ground[1:-1, 1:-1] = terrain == FLOOR
-    open_, distance = ground.ravel().tolist(), [FAR] * ((H + 2) * wide)
-    start = (target[1] + 1) * wide + target[0] + 1
-    distance[start] = 0
-    queue = [start]
-    around = (-wide, 1, wide, -1, 1 - wide, 1 + wide, wide - 1, -1 - wide)
-    for square in queue:
-        d = distance[square] + 1
-        for step in around:
-            other = square + step
-            if open_[other] and distance[other] == FAR:
-                distance[other] = d
-                queue.append(other)
-    return np.array(distance, np.int32).reshape(H + 2, wide)[1:-1, 1:-1]
 
 
 class Plan:
@@ -94,17 +76,9 @@ class Execution:
         self.busy &= ~single
         r = np.nonzero(self.busy & (self.kind == WALK) & (s.mode == NO_PROMPT))[0]
         if len(r):
-            x, y = s.x[r], s.y[r]
-            nx, ny = np.clip(x[:, None] + MOVES[:, 0], 0, W - 1), np.clip(y[:, None] + MOVES[:, 1], 0, H - 1)
-            field = self.fields[self.which[r]]
-            k = np.arange(len(r))
-            ahead = field[k[:, None], ny, nx]
-            taken = (s.alive[r][:, None] & (s.mx[r][:, None] == nx[..., None]) & (s.my[r][:, None] == ny[..., None])).any(-1)
-            ahead = np.where(taken, FAR, ahead)
-            there = field[k, y, x] == 0
+            step, there, stuck = follow(s, r, self.fields[self.which[r]])
             item = s.object_at(s.x[:, None], s.y[:, None])[r, 0]
-            stuck = ahead.min(1) >= FAR
-            out[r] = np.where(there, np.where(item, PICKUP, out[r]), np.where(stuck, out[r], ahead.argmin(1)))
+            out[r] = np.where(there, np.where(item, PICKUP, out[r]), np.where(stuck, out[r], step))
             self.busy[r[there | stuck]] = False
         self.t += 1
         return out
@@ -120,23 +94,28 @@ def choose(logits, visits, rng):
 
 
 def imagine(game, plans, rows, horizon, gamma, rng):
-    """Play every row of `game` by its plan and then as the agent; returns the score of every row."""
-    execution = Execution(plans, rows)
+    """Play every row of `game` by its plan and then as the agent; returns the score of every row.
+    horizon: steps to look ahead, one number or one per row."""
+    execution, horizon = Execution(plans, rows), np.broadcast_to(horizon, len(rows))
     score, total, discount, going = np.zeros(len(rows)), np.zeros(len(rows)), 1.0, np.arange(len(rows))
-    for _ in range(horizon):
+    for t in range(1, int(horizon.max()) + 1):
         visits = game.visits[np.arange(len(going)), game.s.y, game.s.x]
-        action = execution.actions(game.s, choose(game.logits, visits, rng))
-        total += discount * game.step(action)
+        own = choose(game.logits, visits, rng)
+        if isinstance(game, Dream) and game.fetching.any():
+            own = game.fetch(own)
+            execution.busy &= ~game.fetching
+        total += discount * game.step(execution.actions(game.s, own))
         discount *= gamma
-        if game.over.sum() >= max(1, len(going) // 4):   # drop finished games now and then
-            score[going[game.over]] = total[game.over]
-            left = np.nonzero(~game.over)[0]
+        last = horizon[going] == t   # looked far enough: the rest is the agent's own estimate
+        if last.any() or game.over.sum() >= max(1, len(going) // 4):   # drop finished games now and then
+            done = last | game.over
+            score[going[done]] = (total + discount * game.weight * np.where(game.over, 0, game.values))[done]
+            left = np.nonzero(~done)[0]
             if not len(left):
-                return score
+                break
             game.keep(left)
             execution.keep(left)
             going, total = going[left], total[left]
-    score[going] = total + discount * game.weight * np.where(game.over, 0, game.values)
     return score
 
 
@@ -215,6 +194,7 @@ class Player:
         self.env, self.state, self.tracker = env, state, Tracker()
         self.time = self.execution = self.known = self.goal = self.ways = self.terrain = None
         self.hidden = []
+        self.looked = np.zeros((H, W), bool)   # squares that have been in plain sight, see Places
         self.age = 0   # moves since the last decision
 
     def look(self, pace=None, rng=None):
@@ -229,6 +209,8 @@ class Player:
         match = self.tracker.update(places, passed)
         self.time = now
         self.scene = Scenes.of_screen(raw, self.env.memory, self.tracker)
+        if pace is not None and self.missing() is not None:
+            look_around(self.looked, self.scene)
         if pace is None or not passed:
             return
         for place in set(places) - set(match.values()):   # a monster that comes into view is one that we had lost
@@ -239,6 +221,14 @@ class Player:
             self.hidden += [Hidden(place, still) for place, still in before.items() if place not in match]
         if self.hidden:
             self.hidden = [h for h in self.hidden if h.turn(self.scene, self.known_ways(), pace, rng)]
+
+    def missing(self):
+        """What has to be looked for next: the wand; with the wand in hand the stairs (a monster guards them, which
+        the imagined way there does not show); or None."""
+        s = self.scene
+        if not s.wand[0]:
+            return None if (s.present & s.is_wand)[0].any() else WAND
+        return None if s.exits[0].any() else STAIRS
 
     def known_ways(self):
         if self.ways is None or not np.array_equal(self.terrain, self.scene.terrain[0]):
@@ -263,7 +253,7 @@ class PlanningAgent:
     gives it the screen); play() plays many games side by side, which is much faster: their imagined games
     share one batch."""
 
-    def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, explore=1, gamma=0.99,
+    def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, search=12, gamma=0.99,
                  parallel=2, width=8, seed=0):
         if policy.meta['n_actions'] != 11:
             raise ValueError('Planning needs an agent with the 11 native inputs')
@@ -271,7 +261,7 @@ class PlanningAgent:
         self.pace = source.pace.numpy() if isinstance(source, ScreenModel) else None
         self.copies, self.horizon, self.every = copies, horizon, every
         self.squares, self.margin, self.doubt, self.gamma, self.parallel, self.width = squares, margin, doubt, gamma, parallel, width
-        self.explore = explore   # 1: imagined games stop where something new would come into view (see Dream)
+        self.search = search   # copies per plan while the wand has not been found, each with its own guess of the place; 0: no guesses
         self.macro = False
         self.on_item, self.text = layout(policy.meta['obs_dim'])
         self.rng = np.random.default_rng(seed)
@@ -331,7 +321,7 @@ class PlanningAgent:
             p.look(self.pace, self.rng)
             own.append(choose(logits[i:i + 1], p.env.memory.visits[p.scene.y, p.scene.x], self.rng))
             if self.source != 'none' and self._time_to_think(p):
-                p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits[i], values[i], p.hidden)
+                p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits[i], values[i], p.hidden, self.guesses(p))
                 thinking.append(p)
         self.totals['moves'] += len(players)
         if thinking:
@@ -360,6 +350,20 @@ class PlanningAgent:
         return p.goal is not None and not p.execution.busy[0]
 
     # --- decisions ---
+
+    def guesses(self, p):
+        """Where the wand may be, when it has not been found and there are places left to look at; later the same for
+        the stairs, unless a monster has to be dealt with first."""
+        what = p.missing() if self.pace is not None and self.search else None
+        if what is None or what == STAIRS and p.threat():
+            return None
+        places = Places(p.scene.terrain[0], p.looked)
+        if not len(places):
+            return None
+        reach = steps_to(p.scene.terrain[0], (int(p.scene.x[0]), int(p.scene.y[0])))
+        steps = reach[places.entry[:, 1], places.entry[:, 0]]
+        chance = self.source.place_chance(places, what) * (steps < FAR)
+        return Guesses(what, places, chance, self.search, self.rng) if chance.sum() > 0 else None
 
     def rule(self, p):
         """Walk to a wand in view, or to the stairs once a monster was killed; else the agent."""
@@ -394,7 +398,7 @@ class PlanningAgent:
                 far_apart.append(c)
             if len(far_apart) == self.squares:
                 break
-        targets += far_apart
+        targets += far_apart if p.root.guesses is None else [(int(a), int(b)) for a, b in p.root.guesses.entry]
         ys, xs = np.nonzero((reach > 1) & (reach <= 20))
         if len(xs):
             pick = self.rng.choice(len(xs), min(self.squares, len(xs)), replace=False)
@@ -415,22 +419,28 @@ class PlanningAgent:
         """The best plan of every player."""
         if self.source == 'rule':
             return [self.rule(p) for p in players]
-        plans, rows, start, slices, dice = [], [], [], [], []
+        plans, rows, start, slices, dice, horizon = [], [], [], [], [], []
         for i, p in enumerate(players):
             mine = self.plans(p)
-            copies = self.copies if p.threat() else max(1, self.copies // 2)   # little is random without a monster
+            ahead = self.horizon
+            if p.root.guesses is not None:   # look far enough to reach the edge of what is known
+                copies, far = self.search, max(plan.field[p.scene.y[0], p.scene.x[0]] for plan in mine if plan.kind == WALK)
+                ahead = min(max(ahead, int(far) + 15), 100)
+            else:
+                copies = self.copies if p.threat() else max(1, self.copies // 2)   # little is random without a monster
             slices.append((len(plans), len(mine), len(rows), copies))
             rows += [len(plans) + j for j in range(len(mine)) for _ in range(copies)]
             start += [i] * (len(mine) * copies)
-            dice += [i * self.copies + k for _ in mine for k in range(copies)]   # copy k of every plan has the same luck
+            horizon += [ahead] * (len(mine) * copies)
+            first = dice[-1] + 1 if dice else 0
+            dice += [first + k for _ in mine for k in range(copies)]   # copy k of every plan has the same luck
             plans += mine
         rows, start = np.array(rows), np.array(start)
         if self.source == 'real':
             scores = self._real(players, plans, rows, start)
         else:
             game = Dream(self.source, self.policy, [p.root for p in players], start, self.rng, dice)
-            game.explore = bool(self.explore)
-            scores = imagine(game, plans, rows, self.horizon, self.gamma, self.rng)
+            scores = imagine(game, plans, rows, np.array(horizon), self.gamma, self.rng)
         self.totals['imagined'] += len(rows)
         best = []
         for p, (first, count, row, copies) in zip(players, slices):
@@ -441,6 +451,8 @@ class PlanningAgent:
             doubt = self.doubt * gain.std(1) / np.sqrt(max(1, copies - 1))
             average = each.mean(1) - doubt
             average[0] += self.margin
+            if p.walking():   # nor for a new goal that is no better than the one we are walking to
+                average += [self.margin * (plan.kind == WALK and plan.target == p.goal) for plan in plans[first:first + count]]
             p.scores = list(zip(plans[first:first + count], average))   # for the viewer and the tests
             best.append(plans[first + int(average.argmax())])
         return best
@@ -478,7 +490,7 @@ class PlanningAgent:
 def parse(spec):
     """'plan:agent=...,model=...,copies=4' -> settings; model: a file, 'real', 'rule' or 'none'."""
     settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(',') if item)
-    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, explore=int, parallel=int, width=int, seed=int)
+    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, search=int, parallel=int, width=int, seed=int)
     unknown = set(settings) - set(kinds)
     if unknown or 'agent' not in settings:
         raise ValueError(f'Planning needs agent=...; unknown settings: {sorted(unknown)}')

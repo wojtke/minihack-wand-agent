@@ -11,11 +11,11 @@ from wand_agent.env import AgentEnv
 from wand_agent.features import MONSTER, encode_message, obs_dim
 from wand_agent.maps import MapSpec
 from wand_agent.native import text
-from wand_agent.planning import (AGENT, FAR, SHOT, STEP, WALK, Execution, Plan, Player, PlanningAgent, imagine, parse, steps_to)
+from wand_agent.planning import (AGENT, SHOT, STEP, WALK, Execution, Plan, Player, PlanningAgent, imagine, parse)
 from wand_agent.ppo import ActorCritic, save_model
-from wand_agent.screen_model import (FIRE, FLOOR, MOVES, PICKUP, WALL, ZAP, Dream, GameRecord, Root, Scenes, ScreenModel,
-                                     Tracker, Ways, approach, bounce_inputs, check, in_sight, learn, merge, monster_inputs,
-                                     ray_inputs, turn)
+from wand_agent.screen_model import (DARK_STEPS, FAR, FIRE, FLOOR, MOVES, PICKUP, PLACE_INPUTS, UNKNOWN, WALL, ZAP, H, W, Dream, GameRecord, Guesses,
+                                     Places, Root, Scenes, ScreenModel, Tracker, Ways, approach, bounce_inputs, check,
+                                     edge_of_known, in_sight, learn, learn_places, merge, monster_inputs, ray_inputs, steps_to, turn)
 
 REWARDS = dict(wand_bonus=0.5, death_penalty=1.0, kill_bonus=0.5, visit_bonus=0.01, bonus_cap=4.0)
 
@@ -118,7 +118,7 @@ class LearningTests(unittest.TestCase):
     def test_lessons_fit_together(self):
         for name, (inputs, answers) in self.lessons.items():
             self.assertEqual(len(inputs), len(answers), name)
-            self.assertTrue(set(np.unique(inputs)) <= {0, 1}, name)
+            self.assertTrue(set(np.unique(inputs)) <= (set(range(4)) if name == 'place' else {0, 1}), name)   # place: a map
         self.assertGreater(len(self.lessons['monster'][0]), 50)
 
     def test_learns_what_moves_do(self):
@@ -156,34 +156,6 @@ class LearningTests(unittest.TestCase):
             moves, walls = moves + int(moved.sum()), walls + int((moved & (on != FLOOR)).sum())
         self.assertGreater(moves, 50)
         self.assertLess(walls / moves, 0.04)   # a model from so few games walks through a wall now and then
-
-
-    def test_imagined_games_stop_where_something_new_would_be_seen(self):
-        """The wand of Peek4 lies in a dark room: a game that goes on in the dark could never be won."""
-        net, rng, env = policy(), np.random.default_rng(3), AgentEnv('Peek4', text=True)
-        env.reset(5)
-        player = Player(env, net.initial_state(1))
-        player.look()
-        s, terrain = player.scene, player.scene.terrain[0]
-        root = Root(s, env.raw, env.memory, 0, net.initial_state(1), np.zeros(11), 0.0)
-        reach = steps_to(terrain, (int(s.x[0]), int(s.y[0])))
-        self.assertFalse(root.edge[s.y[0], s.x[0]])                # we stand there already
-        near = np.where(root.edge, reach, 9999)
-        y, x = np.unravel_index(near.argmin(), near.shape)
-        self.assertLess(near[y, x], 40)
-        for wand in (False, True):
-            dream = Dream(self.model, net, [root], np.zeros(8, int), rng)
-            dream.s.wand[:] = wand
-            walk, ended = Execution([Plan(WALK, (x, y), steps_to(terrain, (x, y)))], np.zeros(8, int)), 0
-            for _ in range(int(near[y, x]) + 10):
-                over, value = dream.over.copy(), dream.weight * dream.values
-                reward = dream.step(walk.actions(dream.s, dream.logits.argmax(1)))
-                for i in np.nonzero(dream.over & ~over & (dream.weight > 0.01) & ~dream.won)[0]:
-                    self.assertTrue(root.edge[dream.s.y[i], dream.s.x[i]])
-                    self.assertAlmostEqual(reward[i], value[i], places=5)
-                    ended += 1
-            self.assertEqual(ended > 4, not wand)                  # with the wand in hand the search is over
-        env.close()
 
 
     def test_a_kill_that_wins_teaches_the_ray_and_the_goal(self):
@@ -301,6 +273,127 @@ class HiddenTests(unittest.TestCase):
         self.assertEqual(seen, [0.])
 
 
+def explore(env, seed, steps=150, things=1):
+    """A game that walks to the nearest unknown part of the map until the wand (2: and the stairs) has been seen."""
+    env.reset(seed)
+    record, done = GameRecord(env), False
+    while not done and None in record.found[:things] and len(record.steps) < steps:
+        s = record.scenes[-1]
+        terrain, x, y = s.terrain[0], int(s.x[0]), int(s.y[0])
+        far = np.where(edge_of_known(terrain, env.memory.visits), steps_to(terrain, (x, y)), FAR)
+        if far.min() == FAR:
+            break
+        ty, tx = np.unravel_index(far.argmin(), far.shape)
+        way = steps_to(terrain, (tx, ty))
+        action = min(range(8), key=lambda k: way[min(max(y + MOVES[k][1], 0), 20), min(max(x + MOVES[k][0], 0), 78)])
+        _, reward, done, info = env.step(action)
+        record.add(env, action, reward, done, info)
+    return record
+
+
+class DarkTests(unittest.TestCase):
+    """The wand that has not been found yet."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.env = AgentEnv('Peek4:asleep=1', text=True, **REWARDS)
+        cls.records = [explore(cls.env, 1000 + i) for i in range(40)]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.close()
+
+    def test_places_are_unseen_and_their_way_starts_on_known_floor(self):
+        self.env.reset(5)
+        player = Player(self.env, None)
+        player.look(PACE)
+        terrain, s = player.scene.terrain[0], player.scene
+        places = Places(terrain, player.looked)
+        self.assertGreater(len(places), 10)
+        self.assertTrue((terrain[places.y, places.x] == UNKNOWN).all())
+        self.assertFalse(in_sight(s, np.zeros(len(places), int), places.x, places.y, dark=True, sure=True).any())
+        self.assertTrue((terrain[places.entry[:, 1], places.entry[:, 0]] == FLOOR).all())
+        for i in range(0, len(places), 5):
+            way = steps_to(places.carve(i), tuple(places.entry[i]))
+            self.assertEqual(way[places.y[i], places.x[i]], places.steps[i])
+        picture = places.inputs(0)
+        self.assertEqual(picture.shape, (len(places), PLACE_INPUTS))
+        flipped = places.inputs(0, (-1, 1))[:, :81].reshape(-1, 9, 9)
+        np.testing.assert_array_equal(flipped[:, :, ::-1], picture[:, :81].reshape(-1, 9, 9))
+
+    def test_the_model_learns_behind_which_door_the_wand_can_be(self):
+        lessons = [r.lessons() for r in self.records]
+        known, answers = merge(lessons)['place']
+        self.assertGreater(len(known), 60)
+        for (terrain, looked), (x, y, _) in zip(known[:20], answers):
+            places = Places(terrain, looked > 0)
+            self.assertTrue(((places.x == x) & (places.y == y)).any())
+        torch.manual_seed(0)
+        model = ScreenModel()
+        learn_places(model.place, known, answers, 200, np.random.default_rng(0))
+        nothing = {k: (np.zeros((0, 1)), []) for k in ('player', 'monster', 'ray', 'bounce', 'goal', 'harm', 'message')}
+        report = check(model, {**nothing, 'place': (known, answers), 'worth': (np.zeros((1, 8)), np.zeros(1))})
+        self.assertGreater(report['place'], 4 * report['place_even'], report)   # on the games it has learned from: they are few
+
+    def test_games_teach_where_the_stairs_are_too(self):
+        grid = corner().grid
+        env = AgentEnv(MapSpec('nook', {}, grid, (3, 6), (2, 6), (9, 1), [], horizon=100), text=True, **REWARDS)   # stairs in the room
+        record = explore(env, 1000, 100, 2)
+        env.close()
+        known, answers = record.lessons()['place']
+        self.assertEqual(set(answers[:, 2]), {1})                 # the wand was in view at once
+        self.assertGreater(len(known), 1)
+        self.assertTrue((np.diff((known[:, 0] == UNKNOWN).sum((1, 2))) < 0).all(), (known[:, 0] == UNKNOWN).sum((1, 2)))   # less and less is unknown
+        for terrain, looked in known:
+            self.assertTrue(len(Places(terrain, looked > 0)))
+
+    def test_imagined_games_find_the_wand_only_at_the_guessed_place(self):
+        net, rng = policy(), np.random.default_rng(3)
+        self.env.reset(5)
+        player = Player(self.env, net.initial_state(1))
+        player.look(PACE)
+        s, places = player.scene, Places(player.scene.terrain[0], player.looked)
+        guesses = Guesses(0, places, np.ones(len(places)), 12, rng)
+        root = Root(s, self.env.raw, self.env.memory, 0, net.initial_state(1), np.zeros(11), 0.0, guesses=guesses)
+        reach = steps_to(s.terrain[0], (int(s.x[0]), int(s.y[0])))
+        entries = sorted({tuple(map(int, e)) for e in guesses.entry}, key=lambda e: reach[e[1], e[0]])
+        self.assertGreater(len(entries), 2)
+        x, y = entries[0]                                    # everybody walks to the nearest one
+        model = ScreenModel()
+        model.player = Walker()
+        dream = Dream(model, net, [root], np.zeros(12, int), rng)
+        walk = Execution([Plan(WALK, (x, y), steps_to(s.terrain[0], (x, y)))], np.zeros(12, int))
+        for _ in range(int(reach[y, x])):
+            dream.step(walk.actions(dream.s, np.full(12, 8)))
+        there = (dream.s.x == x) & (dream.s.y == y)
+        self.assertTrue(there.all())
+        right = (guesses.entry == (x, y)).all(1)
+        self.assertTrue((~dream.searching[right]).all() and dream.searching.any())
+        for i in np.nonzero(~dream.searching)[0]:
+            self.assertTrue((dream.s.present & dream.s.is_wand)[i].any())
+            way = steps_to(dream.s.terrain[dream.s.map[i]], (x, y))
+            self.assertLess(way[guesses.y[i], guesses.x[i]], FAR)
+        self.assertFalse((dream.s.present & dream.s.is_wand)[dream.searching].any())
+        # What has come into view is taken, whatever the plan was; the others go on with their plan (here: wait).
+        found = ~dream.searching
+        np.testing.assert_array_equal(dream.fetching, found)
+        for _ in range(3 * DARK_STEPS):
+            dream.step(dream.fetch(np.full(12, 9)))
+        np.testing.assert_array_equal(dream.s.wand, found)
+        self.assertTrue(((dream.s.x == x) & (dream.s.y == y))[~found].all())
+        self.assertTrue((dream.fetch(np.full(12, 9)) == 9).all())
+
+
+class Walker(torch.nn.Module):
+    """Instead of the player network: every step and every "pick up" works."""
+
+    def forward(self, x):
+        out = torch.full((len(x), 9), -30.)
+        out[:, 0] = out[:, 1] = out[:, 4] = 30.
+        out[:, 2] = torch.where(x[:, 5 + 3 + PICKUP - 7] > 0, 30., -30.)
+        return out
+
+
 class WandTests(unittest.TestCase):
     def test_zaps_and_an_empty_wand_are_counted(self):
         """On 24.12 the planner emptied the wand at a sleeping monster far away and did not notice."""
@@ -349,7 +442,35 @@ class WandTests(unittest.TestCase):
         self.assertEqual(seen, [(0, False), (0, False), (1, False), (1, False), (1, True)])
 
 
+class Counter:
+    """A game that pays 1 per step, for imagine(); the agent's own estimate is 10. Row 2 ends after 3 steps."""
+
+    def __init__(self, n):
+        self.s, self.visits, self.logits, self.values = Position(n), np.zeros((n, H, W), int), np.zeros((n, 11)), np.full(n, 10.)
+        self.over, self.weight, self.rows, self.t = np.zeros(n, bool), np.ones(n), np.arange(n), 0
+
+    def step(self, action):
+        self.t += 1
+        self.over |= (self.rows == 2) & (self.t >= 3)
+        return np.where((self.rows == 2) & (self.t > 3), 0., 1.)
+
+    def keep(self, rows):
+        self.s = Position(len(rows))
+        for name in ('visits', 'logits', 'values', 'over', 'weight', 'rows'):
+            setattr(self, name, getattr(self, name)[rows])
+
+
+class Position:
+    def __init__(self, n):
+        self.x = self.y = self.mode = np.zeros(n, int)
+
+
 class PlanTests(unittest.TestCase):
+    def test_every_imagined_game_looks_ahead_as_far_as_told(self):
+        scores = imagine(Counter(4), [Plan(AGENT)], np.zeros(4, int), np.array([2, 5, 9, 5]), 0.9, np.random.default_rng(0))
+        expected = [sum(0.9 ** k for k in range(n)) + 0.9 ** n * last for n, last in ((2, 10), (5, 10), (3, 0), (5, 10))]
+        np.testing.assert_allclose(scores, expected)
+
     def test_steps_to_goes_around_walls(self):
         terrain = np.full((21, 79), WALL)
         terrain[2:9, 2:9] = FLOOR

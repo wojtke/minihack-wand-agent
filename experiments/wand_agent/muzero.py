@@ -339,6 +339,16 @@ class Lessons:
         self.arrays, self.parts = (e, h, m, *rest), []
         self.split = max(1, int(e.shape[1] * (1 - held_out)))
 
+    def save(self, path):
+        np.savez(path, split=self.split, **{f'a{i}': x for i, x in enumerate(self.arrays)})
+
+    @classmethod
+    def load(cls, path):
+        out = cls()
+        with np.load(path) as data:
+            out.split, out.arrays = int(data['split']), tuple(data[f'a{i}'] for i in range(6))
+        return out
+
     def draw(self, net, size, k, rng, check=False):
         """Arguments of unroll() for `size` random situations."""
         e, h, m, actions, rewards, ends = self.arrays
@@ -373,7 +383,7 @@ def teach_model(net, lessons, updates, c, rng, batch=512):
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
                 num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
-                max_grad_norm=1.0, save_every=500_000, log_every=10)
+                max_grad_norm=1.0, save_every=500_000, log_every=10, keep_lessons=0)
 
 
 def main():
@@ -528,8 +538,10 @@ def train(c, out, agent=None):
                         g.envs.set_level_weights(level_mix(window, mix_levels, c['min_level_share'])[1])
 
                 clock, stats = time.perf_counter(), defaultdict(list)
-                if model_only and global_step >= c['model_steps']:   # the last of these iterations: now learn the model
+                if model_only and (global_step >= c['model_steps'] or iteration == iterations):   # recorded enough: learn the model
                     lessons.finish()
+                    if c['keep_lessons']:
+                        lessons.save(out / 'lessons.npz')
                     stats.update({name: [value] for name, value in teach_model(net, lessons, c['model_updates'], c, rng).items()})
                     lessons = None
                 for _ in range(0 if model_only else c['updates']):

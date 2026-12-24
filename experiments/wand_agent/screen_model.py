@@ -1,8 +1,7 @@
 """A learned model of the screen: what will the player see after this input?
 
 Used to look ahead before a move (planning.py). The model is learned only from the agent's own
-training games and knows only what the player has seen: it has no rules of NetHack in it, and
-squares that were never seen stay unknown.
+training games and knows only what the player has seen: it has no rules of NetHack in it.
 
 It does not predict 21 x 79 characters. One input changes only a few things, and each of them has
 its own small network that looks only at what is near it, so that what was learned on one map can
@@ -12,9 +11,11 @@ hold on another:
     monster  the square a monster goes to, from the terrain around it and the way to the player
     ray      is a monster killed by a zap
     bounce   does the ray come back and kill the player
+    goal     does a kill win the level
     harm     the player's hit points once the monsters have moved (0: dead)
     message  which of the known game messages is shown
     reward   what the change is worth (linear in the events above)
+    place    behind which part of the edge of the known map the wand (the stairs) can be, while it has not been seen
 Directions are turned and mirrored so that all eight look the same to the networks.
 
 Scenes holds many situations as arrays, real or imagined; Dream plays many imagined games at once,
@@ -44,7 +45,7 @@ NO_PROMPT, WHICH_WAND, DIRECTION = 0, 1, 2       # PublicMemory.mode
 REACH = 13                                        # squares of a ray that the networks see
 HP_BINS = 8                                       # hit points as a fraction, in eighths; 0 = dead
 STILL = 5                                         # just appeared, or 0, 1, 2, 3+ turns without moving
-NO_WAY = 255                                      # walking distance without a known way
+NO_WAY, FAR = 255, 9999                                      # walking distance without a known way
 MAX_MONSTERS, MAX_OBJECTS, MAX_EXITS = 4, 6, 2
 MAX_ZAPS = 8                                      # counted; more look the same
 EVENTS = ('time', 'no_time', 'success', 'death', 'wand', 'kill', 'new_square', 'lost_item')   # lost_item: thrown away
@@ -229,21 +230,23 @@ def edge_of_known(terrain, visits):
     return edge & (terrain == FLOOR) & (visits == 0)
 
 
-def in_sight(s, row, x, y):
+def in_sight(s, row, x, y, dark=False, sure=False):
     """[n] does the player of scene row[i] see a monster on the square (x[i], y[i])? Yes when no wall or unknown
-    square is on the straight line between them; the line is drawn from both ends, as they round differently."""
+    square is on the straight line between them; the line is drawn from both ends, as they round differently.
+    dark: unknown squares do not count; False then means that a wall is in the way.
+    sure: both lines must be free (otherwise one is enough, which is closer to the real game)."""
     dx, dy = x - s.x[row], y - s.y[row]
     far = np.maximum(np.abs(dx), np.abs(dy))
     longest = int(far.max(initial=0))
     if longest < 2:
         return np.ones(len(row), bool)
     k, n = np.arange(1, longest)[None], np.maximum(far, 1)[:, None]
-    maps, free = s.map[row][:, None], np.zeros(len(row), bool)
+    maps, lines = s.map[row][:, None], []
     ax, ay = 2 * k * dx[:, None], 2 * k * dy[:, None]
     for qx, qy in (((ax + n) // (2 * n), (ay + n) // (2 * n)), (-((n - ax) // (2 * n)), -((n - ay) // (2 * n)))):
         ground = s.terrain[maps, np.clip(s.y[row][:, None] + qy, 0, H - 1), np.clip(s.x[row][:, None] + qx, 0, W - 1)]
-        free |= ~(((ground == WALL) | (ground == UNKNOWN)) & (k < n)).any(1)
-    return free
+        lines.append(~(((ground == WALL) | (ground == UNKNOWN) & (not dark)) & (k < n)).any(1))
+    return lines[0] & lines[1] if sure else lines[0] | lines[1]
 
 
 class Ways:
@@ -285,6 +288,120 @@ def approach(ways, mx, my, px, py, squares, rng):
     best = left.argmin(1)
     ok = left[n, best] < NO_WAY
     return np.where(ok, qx[n, best], mx), np.where(ok, qy[n, best], my)
+
+
+# --- the wand and the stairs that have not been found --------------------------------------
+
+THINGS = WAND, STAIRS = 0, 1
+DARK_STEPS = 4     # they are imagined at most so many steps behind the edge of what has been seen
+PLACE_WINDOW = 4   # the network sees the map 4 squares around a place
+
+
+def steps_to(terrain, target):
+    """[21, 79] steps from every seen square to the target, 8 directions, floor only (FAR: no way)."""
+    wide = W + 2
+    ground = np.full((H + 2, wide), False)
+    ground[1:-1, 1:-1] = terrain == FLOOR
+    open_, distance = ground.ravel().tolist(), [FAR] * ((H + 2) * wide)
+    start = (target[1] + 1) * wide + target[0] + 1
+    distance[start] = 0
+    queue = [start]
+    around = (-wide, 1, wide, -1, 1 - wide, 1 + wide, wide - 1, -1 - wide)
+    for square in queue:
+        d = distance[square] + 1
+        for step in around:
+            other = square + step
+            if open_[other] and distance[other] == FAR:
+                distance[other] = d
+                queue.append(other)
+    return np.array(distance, np.int32).reshape(H + 2, wide)[1:-1, 1:-1]
+
+
+def follow(s, rows, field):
+    """Walking in the scenes `rows` down their distance fields [n, H, W] -> (input, arrived, no way on)."""
+    x, y, k = s.x[rows], s.y[rows], np.arange(len(rows))
+    nx, ny = np.clip(x[:, None] + MOVES[:, 0], 0, W - 1), np.clip(y[:, None] + MOVES[:, 1], 0, H - 1)
+    ahead = field[k[:, None], ny, nx]
+    taken = (s.alive[rows][:, None] & (s.mx[rows][:, None] == nx[..., None]) & (s.my[rows][:, None] == ny[..., None])).any(-1)
+    ahead = np.where(taken, FAR, ahead)
+    return ahead.argmin(1), field[k, y, x] == 0, ahead.min(1) >= FAR
+
+
+def look_around(looked, s):
+    """Mark in looked [H, W] every square that the player of scene s sees for sure. What is unknown there although
+    the player looked is rock: these levels are lit."""
+    x0, y0 = int(s.x[0]), int(s.y[0])
+    y, x = np.mgrid[0:H, max(0, x0 - 15):min(W, x0 + 16)]
+    y, x = y.ravel(), x.ravel()
+    seen = in_sight(s, np.zeros(len(x), int), x, y, dark=True, sure=True)
+    looked[y[seen], x[seen]] = True
+
+
+class Places:
+    """Where can an unseen thing be? Unknown squares, not looked at, up to DARK_STEPS steps behind known floor.
+
+    x, y, steps: the places; entry: the known floor square [n, 2] where the way there leaves the known map;
+    carve(i): the map with this way as floor."""
+
+    def __init__(self, terrain, looked):
+        self.terrain, self.looked, wide = terrain, looked, W + 2
+        ground = np.full((H + 2, wide), WALL, np.int8)
+        ground[1:-1, 1:-1] = np.where(looked & (terrain == UNKNOWN), WALL, terrain)
+        ground = ground.ravel()
+        steps, self.parent = np.where(ground == FLOOR, 0, 99), np.arange(len(ground))
+        edge = ground == FLOOR
+        for d in range(1, DARK_STEPS + 1):
+            fresh = np.zeros(len(ground), bool)
+            for dx, dy in MOVES:
+                offset = int(dy) * wide + int(dx)
+                new = np.roll(edge, offset) & (ground == UNKNOWN) & (steps > d) & ~fresh
+                self.parent[new] = np.nonzero(new)[0] - offset
+                fresh |= new
+            steps[fresh], edge = d, fresh
+        self.index = np.nonzero((steps > 0) & (steps <= DARK_STEPS))[0]
+        self.steps, entry = steps[self.index], self.index
+        for _ in range(DARK_STEPS):
+            entry = np.where(steps[entry] > 0, self.parent[entry], entry)
+        self.x, self.y = self.index % wide - 1, self.index // wide - 1
+        self.entry = np.stack([entry % wide - 1, entry // wide - 1], 1)
+
+    def __len__(self):
+        return len(self.index)
+
+    def inputs(self, what, flip=(1, 1)):
+        """What the network sees around every place when it looks for the thing `what`; flip: -1 mirrors the
+        picture left-right or up-down."""
+        r = PLACE_WINDOW
+        planes = np.zeros((3, H + 2 * r, W + 2 * r), np.float32)
+        planes[:, r:-r, r:-r] = self.terrain == FLOOR, self.terrain == WALL, self.looked & (self.terrain == UNKNOWN)
+        dy, dx = np.mgrid[-r:r + 1, -r:r + 1]
+        around = planes[:, self.y[:, None] + r + flip[1] * dy.ravel(), self.x[:, None] + r + flip[0] * dx.ravel()]
+        return np.concatenate([np.moveaxis(around, 0, 1).reshape(len(self), -1), one_hot(self.steps - 1, DARK_STEPS),
+                               np.full((len(self), 1), what, np.float32)], 1)
+
+    def carve(self, i):
+        out, square = self.terrain.copy(), self.index[i]
+        while self.parent[square] != square:
+            out[square // (W + 2) - 1, square % (W + 2) - 1] = FLOOR
+            square = self.parent[square]
+        return out
+
+
+PLACE_INPUTS = 3 * (2 * PLACE_WINDOW + 1) ** 2 + DARK_STEPS + 1
+
+
+class Guesses:
+    """The wand or the stairs have not been found: `count` places where they may be, drawn with the chances of the
+    model. terrain: the map with the way to the place; fields: steps to it from every square."""
+
+    def __init__(self, what, places, chance, count, rng):
+        self.what = what
+        # Evenly spread draws: a place with chance 0.25 gets one or two of 6 guesses, never none by bad luck.
+        pick = np.searchsorted(np.cumsum(chance), (rng.random() + np.arange(count)) / count * (1 - 1e-9) * chance.sum())
+        pick = rng.permutation(np.minimum(pick, len(chance) - 1))
+        self.x, self.y, self.entry = places.x[pick], places.y[pick], places.entry[pick]
+        self.terrain = np.stack([places.carve(i) for i in pick])
+        self.fields = np.stack([steps_to(m, (x, y)) for m, x, y in zip(self.terrain, self.x, self.y)])
 
 
 # --- inputs of the networks ---------------------------------------------------------------
@@ -430,8 +547,14 @@ class ScreenModel(nn.Module):
         self.goal = net(KILL_INPUTS, hidden // 4, 1)
         self.harm = net(HARM_INPUTS, hidden, HP_BINS + 1)
         self.message = net(MESSAGE_INPUTS, hidden, N_MESSAGES)
+        self.place = net(PLACE_INPUTS, hidden, 1)
         self.register_buffer('worth', torch.zeros(len(EVENTS)))
         self.register_buffer('pace', torch.tensor([0., 1., 0.]).repeat(STILL, 1))   # chance to move 0, 1, 2 squares, by `still`
+
+    @torch.inference_mode()
+    def place_chance(self, places, what):
+        """Chance of every unseen place to hold the wand (or the stairs), or to be on the way there."""
+        return self.place(torch.from_numpy(places.inputs(what)))[:, 0].softmax(0).numpy().astype(float)
 
     def message_codes(self):
         """[N_MESSAGES, 64] text inputs of the agent for every known message."""
@@ -462,16 +585,15 @@ class ScreenModel(nn.Module):
 class Root:
     """What the planner knows about one real game right now; imagined games start here."""
 
-    def __init__(self, scene, raw, memory, elapsed, state, logits, values, hidden=()):
+    def __init__(self, scene, raw, memory, elapsed, state, logits, values, hidden=(), guesses=None):
         """state, logits, values: the agent's network after it saw this screen (state: None without memory).
-        hidden: monsters out of sight, each with .places [guesses, 2] and .still."""
+        hidden: monsters out of sight, each with .places [guesses, 2] and .still; guesses: where the wand may be."""
         self.scene, self.elapsed, self.state, self.logits, self.values = scene, elapsed, state, logits, values
-        self.hidden = hidden
+        self.hidden, self.guesses = hidden, guesses
         self.visits, self.on_item, self.text = memory.visits, memory.on_item, memory.text
         items = set(map(int, raw['inv_letters'][raw['inv_letters'] != 0]))
         self.items, self.inventory = len(items), np.array([ord(k) in items for k in KEYS], np.float32)
         self.message = encode_message(text(raw['message']))
-        self.edge = edge_of_known(scene.terrain[0], memory.visits)
 
 
 class Dream:
@@ -484,9 +606,9 @@ class Dream:
         A death is not drawn: `weight` holds the chance that the player of each game is still alive, and
         step() returns expected rewards. The score is the same on average and much less noisy.
 
-        The model does not know what lies in the dark. So while no wand has been found, an imagined game ends
-        when the player steps to the edge of what has been seen, with the agent's own estimate (critic) of the
-        situation just before: from real games it knows what looking there is worth."""
+        While the wand (or later the stairs) has not been found, every imagined game hides it in one of the places
+        of root.guesses. When the way there comes into view the player walks there and takes it, whatever the plan
+        was: in the real game the planner would decide anew at that moment, and the agent alone may not see the chance."""
         self.model, self.policy, self.rng, self.n = model, policy, rng, len(start)
         self.codes, self.worth = model.message_codes(), model.worth.numpy()
         self.s = Scenes.join([r.scene for r in roots]).take(start)
@@ -505,8 +627,19 @@ class Dream:
         self.dice = self.rows if dice is None else np.asarray(dice)
         self.sets = int(self.dice.max(initial=0)) + 1
         self.pace, self.ways = np.cumsum(model.pace.numpy(), 1), {}
-        self.edge = np.stack([r.edge for r in roots])
-        self.explore = True
+        self.known_map = self.s.map.copy()
+        self.searching, self.fetching, self.stairs = (np.zeros(self.n, bool) for _ in range(3))
+        self.place_map, self.place, self.entry = np.zeros(self.n, int), np.zeros((self.n, 2), int), np.zeros((self.n, 2), int)
+        self.fields, plain = {}, len(self.s.terrain)
+        for i, root in enumerate(roots):
+            rows = np.nonzero(np.asarray(start) == i)[0]
+            if root.guesses is not None and len(rows):
+                g, k = root.guesses, (self.dice[rows] - self.dice[rows].min()) % len(root.guesses.x)
+                self.searching[rows], self.stairs[rows], self.place_map[rows] = True, g.what == STAIRS, len(self.s.terrain) + k
+                self.place[rows], self.entry[rows] = np.stack([g.x[k], g.y[k]], 1), g.entry[k]
+                self.s.terrain = np.concatenate([self.s.terrain, g.terrain])
+                self.fields[i] = g.fields
+        self.fields, self.plain = np.concatenate(list(self.fields.values())) if self.fields else None, plain
         self.seen = self.s.alive.copy()
         for i, root in enumerate(roots):   # every imagined game takes one guess for each monster out of sight
             rows = np.nonzero(np.asarray(start) == i)[0]
@@ -519,7 +652,8 @@ class Dream:
     def keep(self, rows):
         """Go on with these games only: imagined games end at different times."""
         self.s = self.s.take(rows)
-        for name in ('visits', 'inventory', 'items', 'elapsed', 'last_message', 'killed', 'over', 'won', 'weight', 'logits', 'values', 'seen', 'dice'):
+        for name in ('visits', 'inventory', 'items', 'elapsed', 'last_message', 'killed', 'over', 'won', 'weight', 'logits', 'values', 'seen', 'dice',
+                     'known_map', 'searching', 'fetching', 'stairs', 'place_map', 'place', 'entry'):
             setattr(self, name, getattr(self, name)[rows])
         if self.state is not None:
             index = torch.from_numpy(rows)
@@ -573,7 +707,8 @@ class Dream:
             s.wand = s.wand | wand
             self.items = self.items + under.any(1)
             self.inventory[wand, FIRE] = 1.   # the wand gets the letter f
-        looks = moved & self.edge[s.map, s.y, s.x] & ~s.wand & ~(s.present & s.is_wand).any(1) if self.explore else np.zeros(self.n, bool)
+        if self.searching.any():
+            self._look()
         near = nearness(s, s.x, s.y)
         # The monsters' step.
         if (s.alive & time[:, None]).any():
@@ -606,7 +741,7 @@ class Dream:
         none = np.zeros(self.n, bool)
         worth = self.worth
         alive = np.stack([time, live & ~time, success, none, wand, killed & ~self.killed & ~success, new, none], 1) @ worth
-        reward = self.weight * np.where(looks, self.values, (1 - death) * alive + death * worth[EVENTS.index('death')])
+        reward = self.weight * ((1 - death) * alive + death * worth[EVENTS.index('death')])
         self.weight = self.weight * (1 - death)
         self.killed |= killed
         # The next screen.
@@ -621,18 +756,43 @@ class Dream:
             s.object_at(*here)[:, 0], s.exit_at(*here)[:, 0]))
         self.elapsed = self.elapsed + 1
         self.won |= success
-        self.over |= success | looks | (self.weight < 0.01)
+        self.over |= success | (self.weight < 0.01)
         self._observe(action, previous_mode, self.codes[self._sample(message)])
         return np.where(live, reward, 0.0)
+
+    def _look(self):
+        """The hidden thing comes into view: from the square where the way to it starts, or in a straight line."""
+        s, r = self.s, np.nonzero(self.searching)[0]
+        x, y = self.place[r].T
+        sees = (np.maximum(np.abs(x - s.x[r]), np.abs(y - s.y[r])) <= 8) & in_sight(s, r, x, y, dark=True)
+        sees |= (self.entry[r, 0] == s.x[r]) & (self.entry[r, 1] == s.y[r])
+        r, x, y, stairs = r[sees], x[sees], y[sees], self.stairs[r[sees]]
+        for k, there, places in ((r[~stairs], s.present, (s.ox, s.oy)), (r[stairs], s.exits, (s.ex, s.ey))):
+            free = ~there[k]
+            slot = np.where(free.any(1), free.argmax(1), there.shape[1] - 1)
+            there[k, slot] = True
+            places[0][k, slot], places[1][k, slot] = self.place[k].T
+            if there is s.present:
+                s.is_wand[k, slot] = True
+        s.map[r], self.searching[r], self.fetching[r] = self.place_map[r], False, True
+
+    def fetch(self, own):
+        """The agent's own inputs, but where the hidden thing has come into view: the way to it, then pick it up."""
+        self.fetching &= ~self.s.wand | self.stairs
+        r = np.nonzero(self.fetching & (self.s.mode == NO_PROMPT))[0]
+        if len(r):
+            step, there, stuck = follow(self.s, r, self.fields[self.place_map[r] - self.plain])
+            own[r] = np.where(there, PICKUP, np.where(stuck, own[r], step))
+        return own
 
     def _come_closer(self, r, m, nx, ny):
         """Moves of monsters that the player does not see; nx, ny: what the monster network says, used without a known way."""
         s = self.s
         squares = (self.rng.random((self.sets, MAX_MONSTERS))[self.dice[r], m][:, None] > self.pace[s.still[r, m]]).sum(1)
-        for i in np.unique(s.map[r]):
+        for i in np.unique(self.known_map[r]):
             if i not in self.ways:
                 self.ways[i] = Ways(s.terrain[i])
-            ways, k = self.ways[i], np.nonzero(s.map[r] == i)[0]
+            ways, k = self.ways[i], np.nonzero(self.known_map[r] == i)[0]
             known = ways.steps[ways.index[s.my[r[k], m[k]], s.mx[r[k], m[k]]], ways.index[s.y[r[k]], s.x[r[k]]]] < NO_WAY
             k = k[known]
             nx[k], ny[k] = approach(ways, s.mx[r[k], m[k]], s.my[r[k], m[k]], s.x[r[k]], s.y[r[k]], squares[k], self.rng)
@@ -689,7 +849,7 @@ class Dream:
 
 # --- learning from real games --------------------------------------------------------------
 
-NETWORKS = ('player', 'monster', 'ray', 'bounce', 'goal', 'harm', 'message', 'worth')
+NETWORKS = ('player', 'monster', 'ray', 'bounce', 'goal', 'harm', 'message', 'worth', 'place')
 
 
 class GameRecord:
@@ -701,12 +861,44 @@ class GameRecord:
         self.scenes = [Scenes.of_screen(env.raw, env.memory, self.tracker)]
         self.steps = []
         self.before = self._numbers(env)
+        self.dark, self.looked, self.found = ([], []), np.zeros((H, W), bool), [None, None]   # by THINGS
+        self._note_dark()
 
     @staticmethod
     def _numbers(env):
         from .env import inventory_count
         return dict(time=int(env.raw['blstats'][20]), items=inventory_count(env.raw), killed=env.killed,
                     visited=len(env.visited))
+
+    def _note_dark(self):
+        """Until the wand (the stairs) comes into view: keep what was known of the map whenever that changes."""
+        s = self.scenes[-1]
+        looking = [not s.wand[0], True]
+        for what, there, xs, ys in ((WAND, s.present & s.is_wand, s.ox, s.oy), (STAIRS, s.exits, s.ex, s.ey)):
+            places = np.nonzero(there[0])[0]
+            if self.found[what] is None and len(places):
+                self.found[what] = int(xs[0, places[0]]), int(ys[0, places[0]]), s.terrain[0]
+            looking[what] &= self.found[what] is None
+        if any(looking):
+            look_around(self.looked, s)
+        for what in THINGS:
+            dark = self.dark[what]
+            if looking[what] and (not dark or not np.array_equal(dark[-1][0], s.terrain[0])):
+                dark.append((s.terrain[0], self.looked.copy()))
+
+    def _places(self):
+        """What was known ([n, 2, 21, 79]: map, squares looked at) and the unseen place closest to the thing: [n, 3] x, y, what."""
+        known, answers = [], []
+        for what in THINGS:
+            if self.found[what] is not None:
+                way = steps_to(self.found[what][2], self.found[what][:2])
+                for terrain, looked in self.dark[what]:
+                    places = Places(terrain, looked)
+                    steps = way[places.y, places.x]
+                    if len(places) and steps.min() < FAR:
+                        known.append(np.stack([terrain, looked]))
+                        answers.append((places.x[steps.argmin()], places.y[steps.argmin()], what))
+        return np.array(known, np.int8).reshape(-1, 2, H, W), np.array(answers, int).reshape(-1, 3)
 
     def add(self, env, action, reward, done, info):
         """The step the environment has just made."""
@@ -722,6 +914,7 @@ class GameRecord:
             self.tracker.use(env.memory, PublicMemory.mode(env.raw), row['time'])
             row['match'] = self.tracker.update(monsters_in_view(env.raw), row['time'])
             self.scenes.append(Scenes.of_screen(env.raw, env.memory, self.tracker))
+            self._note_dark()
             self.before = now
         self.steps.append(row)
 
@@ -783,6 +976,7 @@ class GameRecord:
         wand[kept] = [bool(q.wand[0]) for q in later]
         events = np.stack([time, ~time, won, died, wand & ~s.wand & kept, get('killed'), get('new'), get('lost')], 1).astype(np.float32)
         out['worth'] = (events, np.array([r['reward'] for r in self.steps], np.float32))
+        out['place'] = self._places()
         for name, (x, y) in out.items():   # all inputs are 0 or 1
             out[name] = x.astype(np.uint8), y
         return out
@@ -825,6 +1019,28 @@ LOSSES = dict(player=player_loss, monster=class_loss, ray=yes_no_loss, bounce=ye
               message=class_loss)
 
 
+def learn_places(network, known, answers, steps, rng, batch=16, lr=2e-3):
+    """Which of the unseen places of a map leads to the wand (the stairs): a choice between the places of that map."""
+    pick = rng.permutation(len(known))[:4000]
+    places = [Places(m[0], m[1] > 0) for m in known[pick]]
+    right = [int(np.nonzero((p.x == x) & (p.y == y))[0][0]) for p, (x, y, _) in zip(places, answers[pick])]
+    what = answers[pick, 2]
+    optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=1e-2)
+    recent = []
+    for step in range(steps):
+        for group in optimizer.param_groups:
+            group['lr'] = lr * max(0.02, 1 - step / steps)
+        chosen = rng.integers(len(places), size=batch)
+        x = np.concatenate([places[i].inputs(what[i], rng.choice([-1, 1], 2)) for i in chosen])
+        parts = network(torch.from_numpy(x))[:, 0].split([len(places[i]) for i in chosen])
+        loss = sum(part.logsumexp(0) - part[right[i]] for i, part in zip(chosen, parts)) / batch
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        recent = (recent + [float(loss.detach())])[-50:]
+    return float(np.mean(recent))
+
+
 def learn(lessons, seed=0, steps=6000, hidden=64):
     """A model from {network: (inputs, answers)}; answers of 'message' are texts."""
     from collections import Counter
@@ -842,6 +1058,8 @@ def learn(lessons, seed=0, steps=6000, hidden=64):
         x, y = data[name]
         if len(x):   # e.g. no zap was ever seen
             losses[name] = round(fit(getattr(model, name), x, y, loss, steps, rng), 4)
+    if len(data['place'][0]):
+        losses['place'] = round(learn_places(model.place, *data['place'], steps // 4, rng), 4)
     still, squares = data['monster'][0][:, -STILL:].argmax(1), np.abs(PATCH[data['monster'][1]]).max(1)
     pace = np.ones((STILL, 3))
     np.add.at(pace, (still, squares), 1)
@@ -878,6 +1096,13 @@ def check(model, lessons):
                    hit_points=float(np.mean(z.argmax(1) == y)))
     if len(lessons['message'][0]):
         out['message'] = float(np.mean(run('message').argmax(1) == [index.get(message_key(m), 0) for m in lessons['message'][1]]))
+    rows = []
+    for (terrain, looked), answer in zip(*lessons['place']):
+        places = Places(terrain, looked > 0)
+        right = (places.x == answer[0]) & (places.y == answer[1])
+        rows.append((model.place_chance(places, answer[2])[right][0], 1 / len(places)))
+    if rows:   # the chance given to the right place, and what it would be with even chances
+        out['place'], out['place_even'] = map(float, np.mean(rows, 0))
     events, reward = lessons['worth']
     out['reward_error'] = float(np.abs(events @ model.worth.numpy() - reward).mean())
     return {k: round(v, 4) for k, v in out.items()} | dict(steps=len(events))
@@ -895,6 +1120,8 @@ def merge(parts):
         else:
             size = dict(ray=RAY_INPUTS, bounce=BOUNCE_INPUTS, monster=MONSTER_INPUTS, goal=KILL_INPUTS).get(name, 1)
             out[name] = (np.zeros((0, size), np.float32), np.zeros(0, int))
+    if not len(out['place'][0]):
+        out['place'] = np.zeros((0, 2, H, W), np.uint8), np.zeros((0, 3), int)
     return out
 
 

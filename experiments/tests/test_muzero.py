@@ -175,6 +175,12 @@ class LearningTests(unittest.TestCase):
             self.assertFalse(torch.equal(net.agent.actor.weight, given))
             first = load(Path(folder, f'step-{2 * batch:09d}.npz'))   # saved after the model has learned
             self.assertTrue(torch.equal(first.agent.actor.weight, given))
+        with tempfile.TemporaryDirectory() as folder:   # nothing but the model phase; its games are kept
+            c.update(model_steps=2 * batch + 1, steps=2 * batch + 1, keep_lessons=1)
+            train(c, Path(folder), agent)
+            rows = [json.loads(line) for line in Path(folder, 'metrics.jsonl').read_text().splitlines()]
+            self.assertEqual(['reward' in r for r in rows], [False, True])
+            self.assertEqual(Lessons.load(Path(folder, 'lessons.npz')).arrays[3].shape, (16, 2 * batch // 16))
         with tempfile.TemporaryDirectory() as folder:   # from a MuZero network: no model phase
             c.update(model_steps=2 * batch, steps=batch)
             train(c, Path(folder), first)
