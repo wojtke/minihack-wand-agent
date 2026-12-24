@@ -71,6 +71,37 @@ python -m wand_agent.ppo --config configs/ppo-text-lstm-maps-sil.json --map-pool
 caffeinate -is python tools/polite_queue.py runs/queue.json                  # format: see the file's header
 ```
 
+## Look ahead: planning, MuZero and learning from the planner
+
+All of this is own code and starts from a trained PPO agent with memory and the 11 native inputs.
+
+**Planning** ([planning.py](experiments/wand_agent/planning.py)). Before a move the agent imagines a few plans (go on as it would, walk to a square, one step, zap) and starts the best one: rollouts as in Sutton & Barto, chapter 8.10, with the agent's critic at the end. The games are imagined in a **model of the screen** ([screen_model.py](experiments/wand_agent/screen_model.py)): small networks learned from the agent's own training games, each for one thing (does a step work, where does a monster go, does a ray hit, what does a hit do ...). It knows only what the player has seen. Monsters that went out of sight are remembered, and while the wand or the stairs have not been found, every imagined game hides them in another likely place.
+
+```sh
+python -m wand_agent.screen_model --agent runs/x/latest.npz --out runs/models/x.npz        # play 1M moves and learn the model
+python -m wand_agent.evaluate --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz --levels Arena Peek4 --out runs/plan.json
+python tools/compare_evals.py "alone=runs/eval-s*.json" "planning=runs/plan-s*.json"      # tables over training seeds
+```
+
+`model=none` is the agent alone, `model=rule` a rule without imagination (walk to a wand in view; after a kill to the stairs), `model=real` copies of the real game with new dice: they know the hidden map, so they are a ceiling and not a fair player. Other settings follow the same way, e.g. `copies=8,horizon=60`.
+
+**MuZero** ([muzero.py](experiments/wand_agent/muzero.py)) learns its model as numbers inside the network instead of a screen, searches in it before every move (Gumbel MuZero, 16 simulations) and learns from the search. [judge_moves.py](experiments/tools/judge_moves.py) compares both models with copies of the real game: which of them knows what one key press leads to?
+
+**Learning from the planner** ([apprentice.py](experiments/wand_agent/apprentice.py)): the same idea as in MuZero, with the screen model. The planner plays training games or watches the agent, the network learns what the planner would do, and the result plays without any planning.
+
+```sh
+python -m wand_agent.muzero --init-from runs/x/latest.npz --steps 10000000 --out runs/muzero/x
+python -m wand_agent.evaluate --model search:model=runs/muzero/x/latest.npz,simulations=64 --out runs/muzero-64.json
+python -m wand_agent.apprentice --agent runs/x/latest.npz --model runs/models/x.npz --out runs/apprentice/x
+```
+
+**Levels from files.** `evaluate` plays any MiniHack des-file, e.g. a test set. `safe=1` lets the planner go on as the agent on a map that it cannot handle and counts such cases (`planner.failed` in the output).
+
+```sh
+python -m wand_agent.evaluate --level-files tests/*.des --horizon 400 --games 20 \
+    --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz,safe=1 --out runs/test-set.json
+```
+
 ## Watch games and training runs
 
 Three commands write self-contained HTML pages in the style of the website (no server, no network; open the file in a browser). The pages are in Polish by default; add `--lang en` (also to `solvability`) for English. Run from `experiments/`:
