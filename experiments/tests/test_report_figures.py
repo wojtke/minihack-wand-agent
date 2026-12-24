@@ -1,0 +1,73 @@
+"""tools/report_figures.py draws every figure from made-up results."""
+# // START GENAI — Claude, 24.12.2026
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+from tools import report_figures as figures
+
+
+def made_up_results(runs, games=40, seeds=(1, 2, 3)):
+    """A results folder with invented numbers, only to test the drawing."""
+    rng = np.random.default_rng(0)
+
+    def evaluation(path, chance, levels=figures.LEVELS):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = {level: dict(episodes=[dict(seed=i, success=bool(rng.random() < min(0.99, chance + 0.03 * (hash(level) % 7)))) for i in range(games)])
+                for level in levels}
+        path.write_text(json.dumps(dict(levels=rows)))
+    for s in seeds:
+        for k, name in enumerate(('none', 'rule', 'model', 'real')):
+            evaluation(runs / ('real' if name == 'real' else 'planning') / f'all-s{s}-{name}.json', 0.2 + 0.18 * k)
+            if name != 'real':
+                evaluation(runs / 'study-race' / f'all-s{s}-{name}.json', 0.2 + 0.18 * k, [f'Arena:race={r}' for r in range(-2, 5)])
+        for label, chance in dict(copies1=0.4, copies16=0.65, horizon5=0.3, horizon15=0.45, horizon60=0.6).items():
+            evaluation(runs / 'study-imagination' / f'all-s{s}-{label}.json', chance)
+        for path, chance in {f'more/all-s{s}/eval': 0.3, f'apprentice-eval/all-s{s}-alone': 0.5, f'apprentice-eval/all-s{s}-planning': 0.6,
+                             f'muzero-eval/all-s{s}-0': 0.25, f'muzero-eval/all-s{s}-16': 0.22}.items():
+            evaluation(runs / f'{path}.json', chance)
+        evaluation(runs / 'study-lessons' / f'all-s{s}-10k.json', 0.3)
+        evaluation(runs / 'study-lessons' / f'all-s{s}-100k.json', 0.5)
+        for name, chance in dict(maps10=0.2, maps100=0.4, maps1000=0.6, all=0.7).items():
+            evaluation(runs / 'generalization' / f'{name}-s{s}' / 'eval.json', chance)
+        for kind, _, _ in figures.KINDS:
+            folder = runs / 'generalization' / f'{kind}-s{s}'
+            folder.mkdir(parents=True, exist_ok=True)
+            with (folder / 'episodes.jsonl').open('w') as file:
+                for step in range(0, 5_000_000, 10_000):
+                    level = str(rng.choice(figures.LEVELS[:14]))
+                    file.write(json.dumps(dict(global_step=step, level=level, success=bool(rng.random() < step / 6e6))) + '\n')
+                file.write('{"global_step": 50')   # a run in progress
+        (runs / 'judge').mkdir(exist_ok=True)
+        (runs / 'judge' / f'all-s{s}.json').write_text(json.dumps(dict(summary=dict(all={
+            name: dict(correlation=c + 0.01 * s) for name, c in
+            {'policy': 0.2, 'real': 0.8, f'screen model all-s{s}': 0.6, f'latent all-s{s}, 1 step': 0.1, f'search all-s{s}, 16': -0.05}.items()}))))
+
+
+class FigureTests(unittest.TestCase):
+    def draw(self, runs, out, *names):
+        with mock.patch('sys.argv', ['figures', '--runs', str(runs), '--out', str(out), *names]):
+            figures.main()
+        return {f.name for f in Path(out).iterdir()}
+
+    def test_every_figure_is_drawn_and_missing_results_are_skipped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(self.draw(Path(folder, 'runs'), Path(folder, 'none')), set())
+            made_up_results(Path(folder, 'runs'))
+            self.assertEqual(self.draw(Path(folder, 'runs'), Path(folder, 'out')), {f'{n}.{kind}' for n in figures.FIGURES for kind in ('pdf', 'png')})
+
+    def test_shares_count_complete_blocks_and_every_level_the_same(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, 'episodes.jsonl')
+            rows = [(10, 'Easy', 1)] * 9 + [(10, 'Pro', 0), (1_000_001, 'Easy', 1), (1_000_002, 'Pro', 1), (2_000_001, 'Pro', 1)]
+            path.write_text(''.join(json.dumps(dict(global_step=s, level=l, success=bool(w))) + '\n' for s, l, w in rows))
+            self.assertEqual(figures.shares(path), {'Easy-Pro': [50.0, 100.0]})
+
+
+if __name__ == '__main__':
+    unittest.main()
+# // END GENAI
