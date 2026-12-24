@@ -785,6 +785,11 @@ class Dream:
                 s.is_wand[k, slot] = True
         s.map[r], self.searching[r], self.fetching[r] = self.place_map[r], False, True
 
+    @property
+    def taken(self):
+        """Games in which the hidden wand has just been found and picked up."""
+        return self.fetching & self.s.wand & ~self.stairs
+
     def fetch(self, own):
         """The agent's own inputs, but where the hidden thing has come into view: the way to it, then pick it up."""
         self.fetching &= ~self.s.wand | self.stairs
@@ -876,7 +881,7 @@ class GameRecord:
     @staticmethod
     def _numbers(env):
         from .env import inventory_count
-        return dict(time=int(env.raw['blstats'][20]), items=inventory_count(env.raw), killed=env.killed,
+        return dict(time=int(env.raw['blstats'][20]), items=inventory_count(env.raw), killed=env.killed, kills=env.kills,
                     visited=len(env.visited))
 
     def _note_dark(self):
@@ -919,7 +924,7 @@ class GameRecord:
             row.update(time=now['time'] > self.before['time'], picked=now['items'] > self.before['items'],
                        lost=now['items'] < self.before['items'],
                        killed=now['killed'] and not self.before['killed'], new=now['visited'] > self.before['visited'],
-                       kill_message='You kill' in text(env.raw['message']), message=text(env.raw['message']))
+                       kill=now['kills'] > self.before['kills'], message=text(env.raw['message']))
             self.tracker.use(env.memory, PublicMemory.mode(env.raw), row['time'])
             row['match'] = self.tracker.update(monsters_in_view(env.raw), row['time'])
             self.scenes.append(Scenes.of_screen(env.raw, env.memory, self.tracker))
@@ -936,7 +941,7 @@ class GameRecord:
         won = np.array([r['ending'] == 'TASK_SUCCESSFUL' for r in self.steps])
         died = np.array([r['ending'] == 'DEATH' for r in self.steps])
         get = lambda key: np.array([bool(r.get(key, False)) for r in self.steps])
-        time, picked, kills = get('time') | won | died, get('picked'), get('kill_message')
+        time, picked, kills = get('time') | won | died, get('picked'), get('kill')
         zapped = s.wand & (s.mode == DIRECTION) & (s.command == 1) & (action < 8) & time
         slain, arrived = won & zapped, won & ~zapped                    # won by the kill itself, or on the stairs
         step = np.where((action < 8)[:, None], MOVES[np.minimum(action, 7)], 0)

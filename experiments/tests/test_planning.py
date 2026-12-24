@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from wand_agent import planning
 from wand_agent.env import AgentEnv
 from wand_agent.evaluate import outcome
 from wand_agent.features import MONSTER, encode_message, obs_dim
@@ -14,7 +15,7 @@ from wand_agent.maps import MapSpec
 from wand_agent.native import text
 from wand_agent.planning import (AGENT, SHOT, STEP, WALK, Execution, Plan, Player, PlanningAgent, RealCopy, imagine, parse)
 from wand_agent.ppo import ActorCritic, save_model
-from wand_agent.screen_model import (DARK_STEPS, FAR, FIRE, FLOOR, MOVES, PICKUP, PLACE_INPUTS, UNKNOWN, WALL, ZAP, H, W, Dream, GameRecord, Guesses,
+from wand_agent.screen_model import (DARK_STEPS, FAR, FIRE, FLOOR, HP_BINS, MOVES, PICKUP, PLACE_INPUTS, UNKNOWN, WALL, ZAP, H, W, Dream, GameRecord, Guesses,
                                      Places, Root, Scenes, ScreenModel, Tracker, Ways, approach, bounce_inputs, check,
                                      edge_of_known, in_sight, learn, learn_places, merge, monster_inputs, ray_inputs, steps_to, turn)
 
@@ -383,6 +384,15 @@ class DarkTests(unittest.TestCase):
         np.testing.assert_array_equal(dream.s.wand, found)
         self.assertTrue(((dream.s.x == x) & (dream.s.y == y))[~found].all())
         self.assertTrue((dream.fetch(np.full(12, 9)) == 9).all())
+        # A game in which the wand was found ends there: longer looking does not change its score. Until 24.12 the player
+        # then stood at the edge of the known map for up to 80 imagined moves, and finding the wand looked bad.
+        model.harm, model.worth[1] = Unhurt(), -0.01        # nobody dies; bumping into the dark costs a little
+        s.alive[:] = False                                  # with a monster near the game would go on
+        plan, steps = Plan(WALK, (x, y), steps_to(s.terrain[0], (x, y))), int(reach[y, x])
+        far, further = (imagine(Dream(model, net, [root], np.zeros(12, int), np.random.default_rng(4)), [plan], np.zeros(12, int), steps + more, 0.99,
+                                np.random.default_rng(4)) for more in (30, 60))
+        np.testing.assert_allclose(far[right], further[right])
+        self.assertGreater(np.abs(far - further)[~right].max(), 0.01)
 
 
 class Walker(torch.nn.Module):
@@ -392,6 +402,15 @@ class Walker(torch.nn.Module):
         out = torch.full((len(x), 9), -30.)
         out[:, 0] = out[:, 1] = out[:, 4] = 30.
         out[:, 2] = torch.where(x[:, 5 + 3 + PICKUP - 7] > 0, 30., -30.)
+        return out
+
+
+class Unhurt(torch.nn.Module):
+    """Instead of the harm network: the player always stays at full strength."""
+
+    def forward(self, x):
+        out = torch.full((len(x), HP_BINS + 1), -30.)
+        out[:, -1] = 30.
         return out
 
 
@@ -419,6 +438,47 @@ class WandTests(unittest.TestCase):
                          [True, False, False, True, True, False])   # past the minotaur to the stairs
         fight = last('l,' + 'zfl' * 3 + 'l' * 12, monster=(6, 2), asleep=True, wand=(2, 2), width=40, stairs=(12, 2))
         self.assertEqual((fight['success'], fight['wand'], fight['killed']), (True, True, True))
+
+    def test_a_kill_is_noticed_when_the_ray_bounces_afterwards(self):
+        """Until 24.12 the planner feared the ghost of every minotaur whose "You kill" message had been overwritten."""
+        rng, overwritten, seen = np.random.default_rng(0), 0, 0
+        for seed in range(16):
+            env = AgentEnv(hall(monster=(7, 2), wand=(2, 2), width=10, asleep=True), text=True, **REWARDS)
+            env.reset(seed)
+            player, record, done = Player(env, None), GameRecord(env), False
+            player.look(ScreenModel().pace.numpy(), rng)
+            for key in 'l,' + 3 * 'zfl':
+                if done or env.kills:
+                    break
+                action = 'kljhunby,zf'.index(key)
+                _, reward, done, info = env.step(action)
+                record.add(env, action, reward, done, info)
+                if not done:
+                    player.look(ScreenModel().pace.numpy(), rng)
+            if env.kills and not done:
+                seen += 1
+                overwritten += 'You kill' not in text(env.raw['message'])
+                self.assertEqual((env.kills, env.killed), (1, 'You kill' in text(env.raw['message'])))
+                self.assertEqual((player.hidden, player.threat()), ([], False))
+                lessons = record.lessons()
+                self.assertTrue(lessons['ray'][1][-1] and len(lessons['goal'][1]) == 1)
+            env.close()
+        self.assertGreater(overwritten, 2)
+        self.assertGreater(seen, overwritten)
+
+    def test_a_kill_beside_another_monster_leaves_the_other_one(self):
+        player = Player.__new__(Player)
+        player.scene = Scenes.of_screen(*self._screen(hall()))
+        x, y = int(player.scene.x[0]), int(player.scene.y[0])
+        order = sorted([(x + 5, y + 1), (x + 6, y), (x + 3, y), (x + 2, y + 1), (x + 4, y - 4)], key=lambda place: player._off_line(*place))
+        self.assertEqual(order, [(x + 3, y), (x + 4, y - 4), (x + 6, y), (x + 2, y + 1), (x + 5, y + 1)])
+
+    @staticmethod
+    def _screen(level):
+        env = AgentEnv(level, text=True)
+        env.reset(0)
+        env.close()
+        return env.raw, env.memory, Tracker()
 
     def test_zaps_and_an_empty_wand_are_counted(self):
         """On 24.12 the planner emptied the wand at a sleeping monster far away and did not notice."""
@@ -569,16 +629,16 @@ class PlanTests(unittest.TestCase):
         player, keys, agent = Player(env, None), 'kljhunby,zf', PlanningAgent(policy(), 'rule')
         player.look()
         for key in 'l,' + 4 * 'zfl':
-            if env.killed:
+            if env.kills:
                 break
             self.assertIsNot(agent.rule(player).target, None) if not player.scene.wand[0] else self.assertEqual(agent.rule(player).kind, AGENT)
             env.step(keys.index(key))
             player.look()
-        self.assertTrue(env.killed)
+        self.assertTrue(env.kills)
         s, plan = player.scene, agent.rule(player)
         self.assertEqual((plan.kind, plan.target), (WALK, (int(s.ex[0, 0]), int(s.ey[0, 0]))))
         self.assertEqual(env.shaping_total, 0)
-        root = Root(s, env.raw, env.memory, env.elapsed, policy().initial_state(1), np.zeros(11), 0.0, killed=env.killed)
+        root = Root(s, env.raw, env.memory, env.elapsed, policy().initial_state(1), np.zeros(11), 0.0, killed=env.kills > 0)
         self.assertTrue(Dream(ScreenModel(), policy(), [root], np.zeros(2, int), np.random.default_rng(0)).killed.all())
         env.close()
 
@@ -643,6 +703,70 @@ class PlanTests(unittest.TestCase):
             names = [show_decision.describe(plan, d['scene'], lang) for plan in d['plans']]
             self.assertIn({'en': 'to the wand', 'pl': 'do różdżki'}[lang], names)
             self.assertEqual(len(show_decision.draw(d, lang).axes), 3)
+
+    def test_a_game_can_be_watched_in_a_page(self):
+        """tools/watch_planning.py: one screen per move, and every imagined game starts at the player of that move."""
+        from tools import watch_planning
+        agent = PlanningAgent(policy(), ScreenModel(['']).eval(), horizon=5, copies=2)
+        game = watch_planning.record(agent, hall(), 3, 'pl')
+        self.assertIsNone(agent.watch)
+        self.assertEqual(len(game['frames']), len(game['map']['diffs']) + 1)
+        fresh = [f['d'] for f in game['frames'] if f['fresh']]
+        self.assertEqual(fresh, list(range(len(game['decisions']))))
+        for d in game['decisions']:
+            starts = {tuple(q['player'][:2]) for plan in d['plans'] for q in plan['games']}
+            self.assertEqual(len(starts), 1)
+            for plan in d['plans']:
+                self.assertEqual((len(plan['games']), len(plan['scores'])), (min(d['copies'], watch_planning.GHOSTS), d['copies']))
+                self.assertTrue(all(len(q['player']) % 2 == 0 and len(q['player']) >= 4 for q in plan['games']))
+        html = watch_planning.build([game], 'pl')
+        self.assertIn('Co wyobraża sobie agent', html)
+        self.assertNotIn('{intro}', html)
+
+    def test_imagined_results_are_compared_with_real_ones(self):
+        """tools/check_imagination.py: what was collected after a move, and the same weight for every game."""
+        from tools import check_imagination
+        agent = PlanningAgent(policy(), ScreenModel(['']).eval(), horizon=3, copies=1, gamma=0.5, width=2, rewards=dict(visit_bonus=0.01, death_penalty=1.0))
+        games = check_imagination.play(agent, hall(asleep=True), range(3))
+        self.assertEqual([g['seed'] for g in games], [0, 1, 2])
+        for g in games:
+            self.assertEqual(g['thoughts'][0][0], 0)
+            self.assertTrue(all(t[0] < g['steps'] and t[1] == 'no wand, monster in view' for t in g['thoughts']))
+            self.assertLess(max(abs(t[4]) for t in g['thoughts']), 2)
+        near, far = (0, 'near', -1.0, 0.0, -1.0), (5, 'far', 0.5, 0.0, 1.0)
+        rows = check_imagination.table([dict(thoughts=[near] * 3 + [far]), dict(thoughts=[(0, 'near', 1.0, 0.0, 1.0)])])
+        self.assertEqual({k: (r['moves'], r['games'], r['truth'], r['error_imagined']) for k, r in rows.items()}, dict(near=(4, 2, 0.0, 0.0), far=(1, 1, 1.0, 0.5)))
+        self.assertEqual((rows['near']['error_critic'], rows['far']['error_critic']), (1.0, 1.0))
+
+    def test_two_equal_goals_do_not_turn_the_player_round(self):
+        """On 24.12 the planner walked between two places for 500 moves because their scores changed places by chance."""
+        env = AgentEnv(hall(monster=(37, 1), wand=(20, 2), width=40, asleep=True), text=True)
+        env.reset(1)
+        agent = PlanningAgent(policy(), ScreenModel(['']).eval(), copies=4)
+        agent.bind(env)
+        p = agent.player
+        p.look()
+        x, y = int(p.scene.x[0]), int(p.scene.y[0])
+        goals = [Plan(WALK, (x + dx, y), steps_to(p.scene.terrain[0], (x + dx, y))) for dx in (5, 9)]
+        agent.plans = lambda player: [Plan(AGENT), *goals]
+        scores = []
+        original, planning.imagine = planning.imagine, lambda game, plans, rows, *_: np.array(scores)[rows] + np.tile([0.1, -0.1], len(rows) // 2)
+        try:
+            for near in (True, False):   # with a monster near only a better plan counts, not the one under way
+                p.threat = lambda: near
+                for mine, other in ((0, 1), (1, 0)):
+                    p.execution, p.goal = Execution([goals[mine]], np.zeros(1, int)), goals[mine].target
+                    p.root = Root(p.scene, env.raw, env.memory, 0, policy().initial_state(1), np.zeros(11), 0.0)
+                    scores[:] = [0.5, 0.0, 0.0]
+                    scores[1 + mine], scores[1 + other] = 0.6, 0.61      # a little better: go on
+                    self.assertIs(agent.think([p])[0], goals[mine])
+                    scores[1 + other] = 0.7                              # clearly better: turn round
+                    self.assertIs(agent.think([p])[0], goals[other])
+                    scores[0], scores[1 + other] = 0.61, 0.0             # the agent's own plan is a little better
+                    self.assertEqual(agent.think([p])[0].kind, AGENT if near else WALK)
+        finally:
+            planning.imagine = original
+            env.close()
 
     def test_settings_are_checked(self):
         self.assertEqual(parse('plan:agent=a.npz,model=real,copies=8'), dict(agent='a.npz', model='real', copies=8))

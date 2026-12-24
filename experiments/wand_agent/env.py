@@ -22,7 +22,9 @@ All extra rewards default to 0 and never enter native_return or evaluation:
   much as dying, while the monster never moves; this makes it clearly worse.
 - kill_bonus: +kill_bonus once per game, read from the game message: the first message
   with "You kill" (e.g. "You kill the minotaur!"). The native reward pays only at the
-  stairs, long after the shot; this pays the shot that removes the monster.
+  stairs, long after the shot; this pays the shot that removes the monster. When the ray
+  bounces after the kill the message is overwritten ("The death ray bounces!") and nothing is
+  paid; `kills` counts every kill, by the experience points in the status line.
 - drop_penalty: -drop_penalty for every inventory item that leaves the inventory
   (thrown flint stones, the thrown sling), counted from the public inventory strings.
   Throwing takes game time, so frozen_penalty does not see it; it never kills the
@@ -127,7 +129,8 @@ class AgentEnv:
         self.potential = self._potential()
         self.visited = {tuple(map(int, self.raw['blstats'][:2]))}
         self.frozen = 0  # inputs in a row that took no game time
-        self.killed = False
+        self.killed = False  # has the kill bonus been earned?
+        self.kills, self.points = 0, int(self.raw['blstats'][nethack.NLE_BL_EXP])
         self.items = inventory_count(self.raw)
         self.armed = has_wand(self.raw)   # has the player ever held the wand? (for evaluations)
         self.active = True
@@ -193,6 +196,8 @@ class AgentEnv:
         if done and info['end_status'].name == 'DEATH':
             shaping -= self.death_penalty
         self.armed = self.armed or has_wand(self.raw)
+        points = int(self.raw['blstats'][nethack.NLE_BL_EXP])
+        self.kills, self.points = self.kills + (points > self.points), max(points, self.points)
         if not self.killed and 'You kill' in text(self.raw['message']):
             self.killed = True
             shaping += self.kill_bonus

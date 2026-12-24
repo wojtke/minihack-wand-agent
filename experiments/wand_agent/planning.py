@@ -33,7 +33,6 @@ import numpy as np
 import torch
 
 from .features import PublicMemory, layout
-from .native import text
 from .screen_model import (FAR, FIRE, MOVES, NO_PROMPT, NO_WAY, PICKUP, STAIRS, WAND, ZAP, H, W, Dream, Guesses, Places, Root,
                            Scenes, ScreenModel, Tracker, Ways, approach, edge_of_known, follow, in_sight, look_around,
                            monsters_in_view, steps_to)
@@ -101,7 +100,8 @@ def imagine(game, plans, rows, horizon, gamma, rng, fetch=True, trace=None):
     """Play every row of `game` by its plan and then as the agent; returns the score of every row.
     horizon: steps to look ahead, one number or one per row.
     fetch: what follows when the hidden wand or stairs come into view. True: the player walks there and takes it;
-    False: the game ends there and the agent's critic, which knows what usually follows, judges the rest.
+    with the wand in hand and nobody near the game ends, because behind the place where it was the imagined map ends
+    too, and the agent's critic, which knows what usually follows, judges the rest. False: it judges from the discovery on.
     trace: a list that gets (rows still going, their Scenes, the chance to be alive) after every step."""
     execution, horizon = Execution(plans, rows), np.broadcast_to(horizon, len(rows))
     score, total, discount, going = np.zeros(len(rows)), np.zeros(len(rows)), 1.0, np.arange(len(rows))
@@ -118,6 +118,8 @@ def imagine(game, plans, rows, horizon, gamma, rng, fetch=True, trace=None):
         last = horizon[going] == t   # looked far enough: the rest is the agent's own estimate
         if not fetch:
             last |= game.fetching
+        elif isinstance(game, Dream):
+            last |= game.taken & ~game.s.alive.any(1)
         if last.any() or game.over.sum() >= max(1, len(going) // 4):   # drop finished games now and then
             done = last | game.over
             score[going[done]] = (total + discount * game.weight * np.where(game.over, 0, game.values))[done]
@@ -205,7 +207,7 @@ class Player:
     def __init__(self, env, state):
         self.env, self.state, self.tracker = env, state, Tracker()
         self.time = self.execution = self.known = self.goal = self.ways = self.terrain = None
-        self.hidden = []
+        self.hidden, self.kills = [], env.kills
         self.looked = np.zeros((H, W), bool)   # squares that have been in plain sight, see Places
         self.age = 0   # moves since the last decision
         # At the last move: the agent's own input, the output of its network, and was a plan followed?
@@ -231,10 +233,21 @@ class Player:
             near = [h.distance(*place) for h in self.hidden]
             if near and min(near) <= 6:
                 del self.hidden[int(np.argmin(near))]
-        if 'kill' not in text(raw['message']):
-            self.hidden += [Hidden(place, still) for place, still in before.items() if place not in match]
+        gone = {place: still for place, still in before.items() if place not in match}
+        if self.env.kills > self.kills:   # somebody is not out of sight but dead: the one in the line of the zap if we can tell
+            self.kills = self.env.kills
+            if gone:
+                del gone[min(gone, key=lambda place: self._off_line(*place))]
+            elif self.hidden:
+                self.hidden.remove(min(self.hidden, key=lambda h: h.distance(int(self.scene.x[0]), int(self.scene.y[0]))))
+        self.hidden += [Hidden(place, still) for place, still in gone.items()]
         if self.hidden:
             self.hidden = [h for h in self.hidden if h.turn(self.scene, self.known_ways(), pace, rng)]
+
+    def _off_line(self, x, y):
+        """How well a ray from the player can have hit this square: first the squares in line, then the closest."""
+        dx, dy = abs(x - int(self.scene.x[0])), abs(y - int(self.scene.y[0]))
+        return min(dx, dy, abs(dx - dy)) > 0, max(dx, dy)
 
     def missing(self):
         """What has to be looked for next: the wand; with the wand in hand the stairs (a monster guards them, which
@@ -371,7 +384,7 @@ class PlanningAgent:
     def prepare(self, p, logits, value):
         """Everything known now, from which the imagined games start."""
         p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits, value, p.hidden, self.guesses(p),
-                      p.env.killed)
+                      p.env.kills > 0)
         return p.root
 
     def _try(self, job, *args):
@@ -418,7 +431,7 @@ class PlanningAgent:
         if not s.wand[0]:
             goals = [(int(a), int(b)) for a, b, on, wand in zip(s.ox[0], s.oy[0], s.present[0], s.is_wand[0]) if on and wand]
         else:
-            goals = [(int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on and p.env.killed]
+            goals = [(int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on and p.env.kills]
         reach = steps_to(terrain, (x, y))
         goals = [g for g in goals if reach[g[1], g[0]] < FAR]
         if not goals:
@@ -468,17 +481,17 @@ class PlanningAgent:
         plans, rows, start, slices, dice, horizon = [], [], [], [], [], []
         for i, p in enumerate(players):
             mine = self.plans(p)
-            ahead = self.horizon
-            if p.root.guesses is not None:   # look far enough to reach the edge of what is known
+            ahead = [self.horizon] * len(mine)
+            if p.root.guesses is not None:   # every walk is imagined to its end, so that it can find what is there
                 copies = self.search
-                far = max((plan.field[p.scene.y[0], p.scene.x[0]] for plan in mine if plan.kind == WALK), default=0)
-                ahead = min(max(ahead, int(far) + 15), 100)
+                ahead = [min(max(self.horizon, int(plan.field[p.scene.y[0], p.scene.x[0]]) + 15), 100) if plan.kind == WALK else self.horizon
+                         for plan in mine]
             else:
                 copies = self.copies if p.threat() else max(1, self.copies // 2)   # little is random without a monster
             slices.append((len(plans), len(mine), len(rows), copies))
             rows += [len(plans) + j for j in range(len(mine)) for _ in range(copies)]
             start += [i] * (len(mine) * copies)
-            horizon += [ahead] * (len(mine) * copies)
+            horizon += [a for a in ahead for _ in range(copies)]
             first = dice[-1] + 1 if dice else 0
             dice += [first + k for _ in mine for k in range(copies)]   # copy k of every plan has the same luck
             plans += mine
@@ -492,17 +505,17 @@ class PlanningAgent:
         self.totals['imagined'] += len(rows)
         best = []
         for p, (first, count, row, copies) in zip(players, slices):
-            each = scores[row:row + count * copies].reshape(count, copies)
-            # Leave the agent's plan (the first) only for a clear gain: better by the margin and by `doubt`
-            # standard errors of the difference under the same dice.
-            gain = each - each[0]
-            doubt = self.doubt * gain.std(1) / np.sqrt(max(1, copies - 1))
-            average = each.mean(1) - doubt
-            average[0] += self.margin
-            if p.walking():   # nor for a new goal that is no better than the one we are walking to
-                average += [self.margin * (plan.kind == WALK and plan.target == p.goal) for plan in plans[first:first + count]]
-            p.scores = list(zip(plans[first:first + count], average))   # for the viewer and the tests
-            best.append(plans[first + int(average.argmax())])
+            each, mine = scores[row:row + count * copies].reshape(count, copies), plans[first:first + count]
+            under_way = [p.walking() and plan.kind == WALK and plan.target == p.goal for plan in mine]
+            # Leave the agent's plan (the first) only for a clear gain: better by the margin and by `doubt` standard errors
+            # of the difference under the same dice. The same holds for a walk under way with nobody near: two goals that
+            # are equally good would otherwise turn the player round every few moves, and it would reach neither.
+            now = under_way.index(True) if any(under_way) and not p.threat() else 0
+            gain = each - each[now]
+            average = each.mean(1) - self.doubt * gain.std(1) / np.sqrt(max(1, copies - 1))
+            average += self.margin * np.array([j == now or walk for j, walk in enumerate(under_way)])
+            p.scores = list(zip(mine, average))   # for the viewer and the tests
+            best.append(mine[int(average.argmax())])
         if self.watch is not None and self.source != 'real':
             self.watch(players, best, rows, scores, slices, trace)
         return best

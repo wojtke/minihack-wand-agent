@@ -81,7 +81,11 @@ All of this is own code and starts from a trained PPO agent with memory and the 
 python -m wand_agent.screen_model --agent runs/x/latest.npz --out runs/models/x.npz        # play 1M moves and learn the model
 python -m wand_agent.evaluate --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz --levels Arena Peek4 --out runs/plan.json
 python tools/compare_evals.py "alone=runs/eval-s*.json" "planning=runs/plan-s*.json"      # tables over training seeds
+python tools/watch_planning.py --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz --games Ring@300000003 --out runs/viz/plan.html
+python tools/check_imagination.py --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz --levels Pro Ring --out runs/truth.json
 ```
+
+`watch_planning.py` writes a page that replays games of the planner: every plan with the scores of its imagined games, acted out on the map. `check_imagination.py` lets the agent play alone and compares what the planner imagines for it with what then really happens. [show_decision.py](experiments/tools/show_decision.py) draws one decision for the report.
 
 `model=none` is the agent alone, `model=rule` a rule without imagination (walk to a wand in view; after a kill to the stairs), `model=real` copies of the real game with new dice: they know the hidden map, so they are a ceiling and not a fair player. Other settings follow the same way, e.g. `copies=8,horizon=60`.
 

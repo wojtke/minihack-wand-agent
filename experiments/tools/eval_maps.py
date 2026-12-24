@@ -16,7 +16,6 @@ from wand_agent.agents import load_agent  # noqa: E402
 from wand_agent.env import AgentEnv, has_wand  # noqa: E402
 from wand_agent.evaluate import wilson  # noqa: E402
 from wand_agent.maps import generate  # noqa: E402
-from wand_agent.native import text  # noqa: E402
 
 CONFIGS = [   # every map leaves the player about 3-4 spare turns (maps.RACE); horde more
     ('arena', dict(pillars=0.05)), ('arena', dict(pillars=0.15)),
@@ -40,15 +39,14 @@ def run(job):
         try:
             agent.reset()
             obs = env.reset(seed)
-            wand = kills = 0
+            wand = 0
             done = False
             while not done:
                 obs, _, done, m = env.step(agent.act(obs))
                 if not done:
                     wand = wand or has_wand(env.raw)
-                    kills += 'You kill' in text(env.raw['message'])
             rows.append(dict(seed=seed, success=m['success'], end=m['end_status'], steps=m['steps'],
-                             wand=bool(wand), kills=kills, race=spec.race))
+                             wand=bool(wand), kills=env.kills, race=spec.race))
         finally:
             env.close()
     return family, knobs, rows
