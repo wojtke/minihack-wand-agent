@@ -97,11 +97,12 @@ def choose(logits, visits, rng):
     return best
 
 
-def imagine(game, plans, rows, horizon, gamma, rng, fetch=True):
+def imagine(game, plans, rows, horizon, gamma, rng, fetch=True, trace=None):
     """Play every row of `game` by its plan and then as the agent; returns the score of every row.
     horizon: steps to look ahead, one number or one per row.
     fetch: what follows when the hidden wand or stairs come into view. True: the player walks there and takes it;
-    False: the game ends there and the agent's critic, which knows what usually follows, judges the rest."""
+    False: the game ends there and the agent's critic, which knows what usually follows, judges the rest.
+    trace: a list that gets (rows still going, their Scenes, the chance to be alive) after every step."""
     execution, horizon = Execution(plans, rows), np.broadcast_to(horizon, len(rows))
     score, total, discount, going = np.zeros(len(rows)), np.zeros(len(rows)), 1.0, np.arange(len(rows))
     for t in range(1, int(horizon.max()) + 1):
@@ -112,6 +113,8 @@ def imagine(game, plans, rows, horizon, gamma, rng, fetch=True):
             execution.busy &= ~game.fetching
         total += discount * game.step(execution.actions(game.s, own))
         discount *= gamma
+        if trace is not None:
+            trace.append((going.copy(), game.s.take(np.arange(len(going))), game.weight.copy()))
         last = horizon[going] == t   # looked far enough: the rest is the agent's own estimate
         if not fetch:
             last |= game.fetching
@@ -284,6 +287,7 @@ class PlanningAgent:
         self.macro = False
         self.on_item, self.text = layout(policy.meta['obs_dim'])
         self.rng = np.random.default_rng(seed)
+        self.watch = None      # called after every decision with everything that was imagined (tools/show_decision.py)
         self.totals = dict(moves=0, decisions=0, changed=0, failed=0, imagined=0, seconds=0.0)
 
     # --- one game ---
@@ -483,7 +487,8 @@ class PlanningAgent:
             scores = self._real(players, plans, rows, start)
         else:
             game = Dream(self.source, self.policy, [p.root for p in players], start, self.rng, dice)
-            scores = imagine(game, plans, rows, np.array(horizon), self.gamma, self.rng, self.fetch)
+            trace = None if self.watch is None else []
+            scores = imagine(game, plans, rows, np.array(horizon), self.gamma, self.rng, self.fetch, trace)
         self.totals['imagined'] += len(rows)
         best = []
         for p, (first, count, row, copies) in zip(players, slices):
@@ -498,6 +503,8 @@ class PlanningAgent:
                 average += [self.margin * (plan.kind == WALK and plan.target == p.goal) for plan in plans[first:first + count]]
             p.scores = list(zip(plans[first:first + count], average))   # for the viewer and the tests
             best.append(plans[first + int(average.argmax())])
+        if self.watch is not None and self.source != 'real':
+            self.watch(players, best, rows, scores, slices, trace)
         return best
 
     def _real(self, players, plans, rows, start):

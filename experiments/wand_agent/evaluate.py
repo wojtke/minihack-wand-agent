@@ -37,8 +37,10 @@ def level_name(name):
 
 
 def outcome(env, seed, metrics):
-    """What is kept of a finished game: its metrics and, after a death, what killed the player."""
-    return dict(seed=seed, **metrics, **(dict(killer=killer(env.native)) if metrics['end_status'] == 'DEATH' else {}))
+    """What is kept of a finished game: its metrics, was the wand taken, was a minotaur killed, and what killed the player."""
+    killed = env.killed or metrics['success'] and str(env.level).startswith('Easy')   # there the kill ends the game
+    return dict(seed=seed, **metrics, wand=env.armed, killed=bool(killed),
+                **(dict(killer=killer(env.native)) if metrics['end_status'] == 'DEATH' else {}))
 
 
 def play_games(agent, level, seeds):

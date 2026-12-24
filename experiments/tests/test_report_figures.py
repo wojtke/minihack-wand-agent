@@ -17,7 +17,9 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
 
     def evaluation(path, chance, levels=figures.LEVELS):
         path.parent.mkdir(parents=True, exist_ok=True)
-        rows = {level: dict(episodes=[dict(seed=i, success=bool(rng.random() < min(0.99, chance + 0.03 * (hash(level) % 7)))) for i in range(games)])
+        rows = {level: dict(episodes=[dict(seed=i, success=bool(rng.random() < min(0.99, chance + 0.03 * (hash(level) % 7))), steps=int(rng.integers(20, 200)),
+                                           killed=bool(rng.random() < 0.8), **[dict(end_status='ABORTED'), dict(end_status='DEATH', killer='minotaur'),
+                                                                               dict(end_status='DEATH', killer='death ray')][i % 3]) for i in range(games)])
                 for level in levels}
         path.write_text(json.dumps(dict(levels=rows)))
     for s in seeds:
@@ -56,9 +58,11 @@ class FigureTests(unittest.TestCase):
 
     def test_every_figure_is_drawn_and_missing_results_are_skipped(self):
         with tempfile.TemporaryDirectory() as folder:
-            self.assertEqual(self.draw(Path(folder, 'runs'), Path(folder, 'none')), set())
+            self.assertEqual(self.draw(Path(folder, 'runs'), Path(folder, 'none')), {'kinds.pdf', 'kinds.png'})   # needs no results
             made_up_results(Path(folder, 'runs'))
-            self.assertEqual(self.draw(Path(folder, 'runs'), Path(folder, 'out')), {f'{n}.{kind}' for n in figures.FIGURES for kind in ('pdf', 'png')})
+            for language in 'en', 'pl':
+                self.assertEqual(self.draw(Path(folder, 'runs'), Path(folder, language), '--lang', language),
+                                 {f'{n}.{kind}' for n in figures.FIGURES for kind in ('pdf', 'png')})
 
     def test_shares_count_complete_blocks_and_every_level_the_same(self):
         with tempfile.TemporaryDirectory() as folder:

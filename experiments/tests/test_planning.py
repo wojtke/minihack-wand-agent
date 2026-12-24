@@ -26,11 +26,11 @@ def policy(seed=0):
     return ActorCritic(obs_dim(text=True), 11, (32, 32), 'relu', True, 16, 2).eval()
 
 
-def hall(monster=(12, 2), wand=(3, 2), width=16, asleep=False):
-    """One lit hall, player at (1, 2), stairs at the right end; places as (x, y) in the hall."""
+def hall(monster=(12, 2), wand=(3, 2), width=16, asleep=False, stairs=None):
+    """One lit hall, player at (1, 2), stairs at the right end if not said otherwise; places as (x, y) in the hall."""
     grid = np.full((5, width), ' ')
     grid[1:-1, 1:-1] = '.'
-    return MapSpec('hall', {}, grid, (1, 2), wand, (width - 2, 1), [('minotaur', monster)], horizon=100, asleep=asleep)
+    return MapSpec('hall', {}, grid, (1, 2), wand, stairs or (width - 2, 1), [('minotaur', monster)], horizon=100, asleep=asleep)
 
 
 def random_games(levels, games, moves=80, seed=0):
@@ -396,9 +396,9 @@ class Walker(torch.nn.Module):
 
 
 class WandTests(unittest.TestCase):
-    def test_evaluations_note_what_killed_the_player(self):
-        def last(keys, **options):
-            env, i = AgentEnv(hall(**options), text=True), 0
+    def test_evaluations_note_how_the_game_was_won_or_lost(self):
+        def last(keys, level=None, **options):
+            env, i = AgentEnv(level or hall(**options), text=True), 0
             env.reset(7)
             for i, key in enumerate(keys):
                 _, _, done, metrics = env.step('kljhunby,zf'.index(key))
@@ -408,9 +408,17 @@ class WandTests(unittest.TestCase):
             env.close()
             return row
         ray = last('ll,' + 'zfh' * 6, asleep=True, monster=(37, 1), width=40)   # the ray comes back from the wall
-        self.assertEqual((ray['end_status'], ray['killer'], ray['seed']), ('DEATH', 'death ray', 7))
-        self.assertEqual(last('jk' * 20, monster=(4, 2), wand=(9, 1))['killer'], 'minotaur')
+        self.assertEqual((ray['end_status'], ray['killer'], ray['seed'], ray['wand'], ray['killed']), ('DEATH', 'death ray', 7, True, False))
+        caught = last('jk' * 20, monster=(4, 2), wand=(9, 1))
+        self.assertEqual((caught['killer'], caught['wand'], caught['killed']), ('minotaur', False, False))
         self.assertNotIn('killer', last('h'))
+        easy = last('zfl', 'Easy')   # the kill itself wins
+        self.assertEqual((easy['success'], easy['wand'], easy['killed']), (True, True, True))
+        far = dict(monster=(30, 3), width=40, asleep=True, stairs=(5, 2), wand=(2, 2))
+        self.assertEqual([last(keys, **far)[k] for keys in ('llll', 'l,lll') for k in ('success', 'wand', 'killed')],
+                         [True, False, False, True, True, False])   # past the minotaur to the stairs
+        fight = last('l,' + 'zfl' * 3 + 'l' * 12, monster=(6, 2), asleep=True, wand=(2, 2), width=40, stairs=(12, 2))
+        self.assertEqual((fight['success'], fight['wand'], fight['killed']), (True, True, True))
 
     def test_zaps_and_an_empty_wand_are_counted(self):
         """On 24.12 the planner emptied the wand at a sleeping monster far away and did not notice."""
@@ -616,6 +624,25 @@ class PlanTests(unittest.TestCase):
                 self.assertRaises(IndexError, agent.moves, players, observations)
             for env in envs:
                 env.close()
+
+    def test_a_decision_can_be_watched_and_drawn(self):
+        """tools/show_decision.py: the picture shows the imagined games that were scored."""
+        from tools import show_decision
+        env, note = AgentEnv(hall(), text=True), show_decision.Notebook()
+        env.reset(0)
+        net = policy()
+        agent, player = PlanningAgent(net, ScreenModel(['']).eval(), horizon=6, copies=3), Player(env, net.initial_state(1))
+        agent.watch = note
+        agent.moves([player], [env.memory.encode(env.raw)])
+        env.close()
+        (d,) = note.decisions
+        self.assertEqual((len(d['paths']), d['scores'].shape), (3 * len(d['plans']), (len(d['plans']), 3)))
+        self.assertTrue(all(1 <= len(path) <= 6 for path in d['paths']))   # an untrained model wins or dies early
+        self.assertEqual(d['plans'][0].kind, AGENT)
+        for lang in 'en', 'pl':
+            names = [show_decision.describe(plan, d['scene'], lang) for plan in d['plans']]
+            self.assertIn({'en': 'to the wand', 'pl': 'do różdżki'}[lang], names)
+            self.assertEqual(len(show_decision.draw(d, lang).axes), 3)
 
     def test_settings_are_checked(self):
         self.assertEqual(parse('plan:agent=a.npz,model=real,copies=8'), dict(agent='a.npz', model='real', copies=8))

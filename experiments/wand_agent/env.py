@@ -129,6 +129,7 @@ class AgentEnv:
         self.frozen = 0  # inputs in a row that took no game time
         self.killed = False
         self.items = inventory_count(self.raw)
+        self.armed = has_wand(self.raw)   # has the player ever held the wand? (for evaluations)
         self.active = True
         return self.memory.encode(self.raw)
 
@@ -191,6 +192,7 @@ class AgentEnv:
             self.potential = potential
         if done and info['end_status'].name == 'DEATH':
             shaping -= self.death_penalty
+        self.armed = self.armed or has_wand(self.raw)
         if not self.killed and 'You kill' in text(self.raw['message']):
             self.killed = True
             shaping += self.kill_bonus
