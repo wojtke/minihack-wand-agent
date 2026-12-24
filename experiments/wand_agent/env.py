@@ -45,13 +45,11 @@ plays the native inputs z, f, d inside this wrapper and stops early if a prompt
 does not appear or the game ends. Every native input still counts against the
 action limit and its time penalty, so evaluation is on the same native game.
 """
-from contextlib import chdir
-from tempfile import TemporaryDirectory
-
 import numpy as np
 from nle import nethack
 
 from .features import MONSTER, PublicMemory
+from .map_pool import MapPool, compile_levels, install
 from .native import HORIZONS, KEYS, MAP_LEVEL_NAMES, make_env, text
 from .terminal import FinalObservation
 
@@ -67,7 +65,8 @@ WASTE_MESSAGES = ('What a strange direction', "You don't have anything to zap", 
 class AgentEnv:
     def __init__(self, level, visit_bonus=0.0, bonus_cap=2.0, wand_bonus=0.0, death_penalty=0.0,
                  align_bonus=0.0, gamma=0.99, macro=False, on_item=False, text=False,
-                 frozen_penalty=0.0, kill_bonus=0.0, drop_penalty=0.0, waste_penalty=0.0, mirror_maps=True):
+                 frozen_penalty=0.0, kill_bonus=0.0, drop_penalty=0.0, waste_penalty=0.0, mirror_maps=True,
+                 map_pool=None, map_count=None):
         if min(visit_bonus, bonus_cap, wand_bonus, death_penalty, align_bonus, frozen_penalty,
                kill_bonus, drop_penalty, waste_penalty) < 0:
             raise ValueError('Bonuses and penalties must be nonnegative')
@@ -83,6 +82,7 @@ class AgentEnv:
         self.map_level = isinstance(level, str) and level in MAP_LEVEL_NAMES
         self.mirror_maps = mirror_maps   # generated levels: flip maps at random (training ablation)
         self.spec = None
+        self.map_pool, self.map_count, self.pools = map_pool, map_count, {}
         if self.map_level:   # a generated level: every reset(seed) builds the map of that seed
             from .maps import make_env as make_map_env, map_for
             self.native = FinalObservation(make_map_env(map_for(level, 0, mirror_maps)))
@@ -101,13 +101,24 @@ class AgentEnv:
     def n_actions(self):
         return len(MACRO_NAMES) if self.macro else len(KEYS)
 
+    def set_level(self, level):
+        """Play another generated level from the next reset on: only the map file differs between them."""
+        if not (self.map_level and level in MAP_LEVEL_NAMES):
+            raise ValueError(f'Cannot switch from {self.level} to {level}')
+        self.level = level
+
+    def _compiled_map(self, seed):
+        if self.map_pool:   # training maps compiled ahead of time (map_pool.py); self.spec stays None
+            if self.level not in self.pools:
+                self.pools[self.level] = MapPool(self.map_pool, self.level, self.mirror_maps, self.map_count)
+            return self.pools[self.level][seed]
+        from .maps import map_for
+        self.spec = map_for(self.level, seed, self.mirror_maps)
+        return compile_levels([self.spec.to_des()])[0]
+
     def reset(self, seed):
         if self.map_level:
-            from .maps import map_for
-            self.spec = map_for(self.level, seed, self.mirror_maps)
-            # The level compiler's script does not quote its working path (see native.make_env).
-            with TemporaryDirectory(prefix='wand-level-') as directory, chdir(directory):
-                self.native.unwrapped.update(self.spec.to_des())
+            install(self.native, self._compiled_map(seed))
         self.raw, _ = self.native.reset(seed=seed)
         self.memory = PublicMemory(self.on_item, self.text)
         self.elapsed = 0

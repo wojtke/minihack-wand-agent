@@ -63,6 +63,14 @@ The policy sees **463 features** from public observations: a local crop, visible
 
 Use a separate run directory per method/config/seed and retain the git revision used. Each run saves resolved `config.json`, completed `episodes.jsonl` (seeds, native returns and bonuses), `summary.json` and weights every 50,000 actions/on exit. Progress is printed to stdout; redirect it if you need a console log. Outputs are gitignored and existing run directories are refused. **Weights-only checkpoints cannot resume optimizer/replay state.** Replay uses about 400 MB, plus PyTorch/environments. Training seeds are below 100,000,000; evaluation defaults to 100,000,000 onward. Keep validation and final-test ranges separate and compare multiple training seeds. These are fixed terrains: different seeds do not establish transfer to new maps.
 
+**Generated maps.** `configs/ppo-text-lstm-maps-sil.json` trains on Easy–Pro and ten kinds of generated maps ([wand_agent/maps.py](experiments/wand_agent/maps.py)), a new map every game. Compiling a map during training makes all parallel games wait, so compile them once and pass the folder. [tools/polite_queue.py](experiments/tools/polite_queue.py) runs a list of trainings in the background (macOS), keeps the whole computer under a processor and memory limit, and pauses on battery.
+
+```sh
+python -m wand_agent.map_pool --maps 20000 --workers 4 --out runs/map-pool   # once, ~10 min, 240 MB
+python -m wand_agent.ppo --config configs/ppo-text-lstm-maps-sil.json --map-pool runs/map-pool --env-workers 4 --out runs/maps-s1
+caffeinate -is python tools/polite_queue.py runs/queue.json                  # format: see the file's header
+```
+
 ## Watch games and training runs
 
 Three commands write self-contained HTML pages in the style of the website (no server, no network; open the file in a browser). The pages are in Polish by default; add `--lang en` (also to `solvability`) for English. Run from `experiments/`:

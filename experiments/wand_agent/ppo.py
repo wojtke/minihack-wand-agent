@@ -412,7 +412,8 @@ def make_envs(c):
                          align_bonus=c['align_bonus'], gamma=c['gamma'], macro=c['macro'],
                          on_item=c['on_item'], text=c['text'], frozen_penalty=c['frozen_penalty'],
                          kill_bonus=c['kill_bonus'], drop_penalty=c['drop_penalty'],
-                         waste_penalty=c['waste_penalty'], mirror_maps=c['mirror_maps'])
+                         waste_penalty=c['waste_penalty'], mirror_maps=c['mirror_maps'],
+                         map_pool=c['map_pool'], map_count=c['map_count'], workers=c['env_workers'])
     if c['env'] == 'memory':
         return MemoryCue(c['num_envs'], seed=c['seed'], delay=c['delay'])
     return GymVector(c['env'], c['num_envs'], seed=c['seed'])
@@ -489,6 +490,7 @@ def progress(window):
 DEFAULTS = dict(lstm=0, ent_final=None, wand_bonus=0.0, death_penalty=0.0, align_bonus=0.0, frozen_penalty=0.0,
                 kill_bonus=0.0, drop_penalty=0.0, waste_penalty=0.0,
                 macro=False, on_item=False, text=False, mirror_maps=True,
+                map_pool=None, map_count=None, env_workers=None,
                 adaptive_levels=False, min_level_share=0.05,
                 rnd=False, rnd_ext_coef=2.0, rnd_int_coef=1.0, rnd_gamma=0.99,
                 rnd_update_proportion=0.25, rnd_hidden=256, rnd_output=64,
@@ -531,6 +533,9 @@ def main():
                    help='Extra input: hashed bag of words of the current and previous game message')
     p.add_argument('--mirror-maps', action=argparse.BooleanOptionalAction,
                    help='Flip generated training maps at random (default on); evaluation always flips them')
+    p.add_argument('--map-pool', help='Folder of maps compiled ahead of time (map_pool.py); default: compile every map on the spot')
+    p.add_argument('--map-count', type=int, help='Train on only the first N maps of each level in the pool')
+    p.add_argument('--env-workers', type=int, help='Processes that step the games (default: one per game, at most 8)')
     p.add_argument('--adaptive-levels', action=argparse.BooleanOptionalAction,
                    help='Choose the level of each next game by recent win rate (levels of --games/--levels only)')
     p.add_argument('--min-level-share', type=float,
@@ -550,6 +555,7 @@ def main():
                        ('clip_vloss', a.clip_vloss),
                        ('visit_bonus', a.visit_bonus), ('bonus_cap', a.bonus_cap),
                        ('on_item', a.on_item), ('text', a.text), ('mirror_maps', a.mirror_maps), ('adaptive_levels', a.adaptive_levels),
+                       ('map_pool', a.map_pool), ('map_count', a.map_count), ('env_workers', a.env_workers),
                        ('min_level_share', a.min_level_share)):
         if value is not None:
             c[key] = value

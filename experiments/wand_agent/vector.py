@@ -21,7 +21,7 @@ import numpy as np
 
 from .env import MACRO_NAMES, AgentEnv
 from .features import obs_dim
-from .native import ALL_LEVELS, KEYS, LEVELS
+from .native import ALL_LEVELS, KEYS, LEVELS, MAP_LEVEL_NAMES
 
 TRAIN_SEED_LIMIT = 100_000_000
 
@@ -29,8 +29,8 @@ TRAIN_SEED_LIMIT = 100_000_000
 class Game:
     """One game slot with its own seed generator and automatic reset.
 
-    It keeps one AgentEnv per level it has played, so it can switch levels
-    between games when level weights are set.
+    It keeps one AgentEnv per original level it has played and one for all generated
+    levels, so it can switch levels between games when level weights are set.
     """
 
     def __init__(self, level, seed_sequence, options=None):
@@ -45,9 +45,12 @@ class Game:
         self.seed = None
 
     def _env(self, level):
-        if level not in self.envs:
-            self.envs[level] = AgentEnv(level, **self.options)
-        return self.envs[level]
+        kind = 'maps' if level in MAP_LEVEL_NAMES else level
+        if kind not in self.envs:
+            self.envs[kind] = AgentEnv(level, **self.options)
+        elif kind == 'maps':
+            self.envs[kind].set_level(level)
+        return self.envs[kind]
 
     def set_weights(self, weights):
         self.weights = weights
