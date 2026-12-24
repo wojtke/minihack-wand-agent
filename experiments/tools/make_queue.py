@@ -15,11 +15,13 @@ KINDS = dict(all='ppo-text-lstm-maps-sil', easypro='ppo-text-lstm-easypro-14g-si
              noriver='ppo-text-lstm-maps-no-river-sil', nopeek='ppo-text-lstm-maps-no-peek-sil')
 LEVELS = ('Easy Medium Hard Pro Arena ArenaPillars Ring Ring3 River River3 Peek4 Peek6 Horde2 Horde3 '
           'EasyMirror MediumMirror HardMirror')
+STUDY = 'Pro Arena Ring River Peek4 Peek6 Horde2'   # one level of every kind, for the studies with many variants
+RACES = ' '.join(f'Arena:race={r}' for r in range(-2, 5))   # moves of head start to the wand
 
 
 class Queue:
-    def __init__(self, runs, code):
-        self.runs, self.code, self.jobs = Path(runs).resolve(), Path(code).resolve(), []
+    def __init__(self, runs, code, settings):
+        self.runs, self.code, self.jobs, self.settings = Path(runs).resolve(), Path(code).resolve(), [], settings
 
     def use(self, code):
         """The jobs added from here on run this copy of the code."""
@@ -48,26 +50,89 @@ class Queue:
 
     # --- step 3: planning with a learned model ---
 
-    def model(self, run, steps=1_000_000):
+    def agent(self, run):
+        return self.runs / 'generalization' / run / 'latest.npz'
+
+    def model_file(self, name):
+        return self.runs / 'models' / f'{name}.npz'
+
+    def player(self, agent, source, **settings):
+        """An agent that looks ahead, as evaluate.py wants it; settings change the usual ones of this queue."""
+        settings = {**self.settings, **settings} if source not in ('none', 'rule') else {}
+        return ','.join([f'plan:agent={agent}', f'model={source}', *(f'{k}={v}' for k, v in settings.items())])
+
+    def model(self, run, steps=1_000_000, name=None):
         """A screen model learned from the games of a finished agent."""
-        out = self.runs / 'models' / f'{run}.npz'
-        self.add(f'model-{run}', [
-            f'{PYTHON} -m wand_agent.screen_model --agent {self.runs}/generalization/{run}/latest.npz --steps {steps} '
+        name = name or run
+        out = self.model_file(name)
+        self.add(f'model-{name}', [
+            f'{PYTHON} -m wand_agent.screen_model --agent {self.agent(run)} --steps {steps} '
             f'--updates 20000 --workers 1 --out {out}'], [out, out.with_suffix('.json')], after=[run])
 
-    def plan(self, run, sources=('none', 'rule', 'model')):
-        """The same agent alone, with the walking rule and with the learned model, on the same games."""
-        folder, agent = self.runs / 'planning', self.runs / 'generalization' / run / 'latest.npz'
-        model = dict(none='none', rule='rule', model=self.runs / 'models' / f'{run}.npz')
-        outs = [folder / f'{run}-{source}.json' for source in sources]
-        self.add(f'plan-{run}', [self.evaluate(f'plan:agent={agent},model={model[source]}', out)
-                                 for source, out in zip(sources, outs)], outs, after=[f'model-{run}'])
+    def compare(self, name, players, after, levels=LEVELS, games=200, folder='planning', **settings):
+        """players: {label: model for evaluate.py}, all on the same games -> <folder>/<name>-<label>.json"""
+        outs = {label: self.runs / folder / f'{name}-{label}.json' for label in players}
+        self.add(f'{folder}-{name}', [self.evaluate(players[label], out, levels, games) for label, out in outs.items()],
+                 list(outs.values()), after=after, **settings)
+
+    def plan(self, run):
+        """The same agent alone, with the walking rule and with the learned model."""
+        agent = self.agent(run)
+        self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'),
+                               model=self.player(agent, self.model_file(run))), [f'model-{run}'])
 
     def real(self, run, games=50):
         """Copies of the real game instead of the model: the ceiling. Slow, so fewer games."""
-        out = self.runs / 'planning' / f'{run}-real.json'
-        self.add(f'real-{run}', [self.evaluate(f'plan:agent={self.runs}/generalization/{run}/latest.npz,model=real', out, games=games)],
-                 [out], after=[run])
+        self.compare(run, dict(real=self.player(self.agent(run), 'real')), [run], games=games, folder='real', cpu=20)
+
+    # --- learning from the planner, and as a control the same processor time for ordinary training ---
+
+    def apprentice(self, run, moves=500_000, rounds=2, workers=4):
+        out, model = self.runs / 'apprentice' / run, self.model_file(run)
+        plan = ','.join(f'{k}={v}' for k, v in self.settings.items())
+        self.add(f'learn-{run}', [
+            f'{PYTHON} -m wand_agent.apprentice --agent {self.agent(run)} --model {model} --moves {moves} --rounds {rounds} '
+            f'--workers {workers} --plan {plan} --out {out}'], [out], after=[f'model-{run}'], cpu=10 * workers, memory=4 * workers)
+        self.compare(run, dict(alone=out / 'latest.npz', planning=self.player(out / 'latest.npz', model)), [f'learn-{run}'], folder='apprentice-eval')
+
+    def more(self, run, steps=30_000_000):
+        out, kind = self.runs / 'more' / run, run.split('-')[0]
+        self.add(f'more-{run}', [
+            f'{PYTHON} -m wand_agent.ppo --config configs/{KINDS[kind]}.json --seed {int(run.split("-s")[1])} --map-pool {self.runs}/map-pool '
+            f'--env-workers 0 --init-from {self.agent(run)} --steps {steps} --out {out}',
+            self.evaluate(out / 'latest.npz', out / 'eval.json')], [out, out / 'eval.json'], after=[run])
+
+    # --- step 4: MuZero ---
+
+    def muzero(self, run, steps=10_000_000, simulations=(0, 16)):
+        out = self.runs / 'muzero' / run
+        self.add(f'muzero-{run}', [
+            f'{PYTHON} -m wand_agent.muzero --init-from {self.agent(run)} --steps {steps} --seed {int(run.split("-s")[1])} '
+            f'--map-pool {self.runs}/map-pool --env-workers 0 --out {out}'], [out], after=[run])
+        self.compare(run, {f'{n}': f'search:model={out}/latest.npz,simulations={n}' for n in simulations}, [f'muzero-{run}'], folder='muzero-eval')
+
+    # --- step 5: when does looking ahead help? ---
+
+    def studies(self, run):
+        agent, model = self.agent(run), self.model_file(run)
+        after = [f'model-{run}']
+        self.compare(run, {f'copies{n}': self.player(agent, model, copies=n) for n in (1, 16)}
+                     | {f'horizon{n}': self.player(agent, model, horizon=n) for n in (5, 15, 60)}, after, STUDY, folder='study-imagination')
+        # A worse model: the same networks, learned from fewer moves.
+        few = {f'{n // 1000}k': n for n in (10_000, 100_000)}
+        for label, steps in few.items():
+            self.model(run, steps, f'{run}-{label}')
+        self.compare(run, {label: self.player(agent, self.model_file(f'{run}-{label}')) for label in few},
+                     [f'model-{run}-{label}' for label in few], STUDY, folder='study-lessons')
+        self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'), model=self.player(agent, model)),
+                     after, RACES, folder='study-race')
+
+    def exchange(self, seed):
+        """What has to know the new maps, the agent or its model? Each with the other's model."""
+        few, all_ = f'easypro-s{seed}', f'all-s{seed}'
+        self.compare(f'pair-s{seed}', {'easypro-agent-all-model': self.player(self.agent(few), self.model_file(all_)),
+                                  'all-agent-easypro-model': self.player(self.agent(all_), self.model_file(few))},
+                     [f'model-{few}', f'model-{all_}'], folder='study-exchange')
 
 
 def main():
@@ -78,24 +143,39 @@ def main():
     p.add_argument('--out', default='runs/queue.json')
     p.add_argument('--day', type=int, default=60, help='Percent of the computer the jobs may take until 22:00')
     p.add_argument('--night', type=int, default=80)
+    p.add_argument('--plan', required=True, help='Settings of the planner in every job, e.g. copies=4,horizon=30')
     a = p.parse_args()
-    queue = Queue(a.runs, a.code)
-    main_runs = (('all', 1), ('easypro', 1), ('noriver', 1), ('all', 2), ('all', 3), ('easypro', 2), ('noriver', 2))
-    for kind, seed in main_runs:
-        queue.train(kind, seed)
-    queue.use(a.planning_code)
-    for kind, seed in main_runs:
-        queue.model(f'{kind}-s{seed}')
-        queue.plan(f'{kind}-s{seed}')
+    queue = Queue(a.runs, a.code, dict(x.split('=') for x in a.plan.split(',')))
+    first = (('all', 1), ('easypro', 1), ('noriver', 1), ('all', 2), ('all', 3), ('easypro', 2), ('noriver', 2))
+    second = (('easypro', 3), ('noriver', 3), ('nopeek', 1), ('nopeek', 2), ('nopeek', 3))
+    best = [f'all-s{seed}' for seed in (1, 2, 3)]
+    for runs in (first, second):
+        queue.use(a.code)
+        for kind, seed in runs:
+            queue.train(kind, seed)
+        queue.use(a.planning_code)
+        for kind, seed in runs:
+            queue.model(f'{kind}-s{seed}')
+            queue.plan(f'{kind}-s{seed}')
+        if runs is first:
+            for run in best:
+                queue.apprentice(run)
+                queue.muzero(run)
+            for run in best:
+                queue.real(run)
+            queue.use(a.code)
+            for run in best:
+                queue.more(run)
+    for run in best:
+        queue.studies(run)
     for seed in (1, 2, 3):
-        queue.real(f'all-s{seed}')
+        queue.exchange(seed)
     queue.use(a.code)
-    for kind, seed in (('easypro', 3), ('noriver', 3), ('nopeek', 1), ('nopeek', 2), ('nopeek', 3)):
-        queue.train(kind, seed)
-    queue.use(a.planning_code)
-    for name in [f'{kind}-s{seed}' for kind, seed in (('easypro', 3), ('noriver', 3), ('nopeek', 1), ('nopeek', 2), ('nopeek', 3))]:
-        queue.model(name)
-        queue.plan(name)
+    for seed in (1, 2, 3):   # how many different maps does an agent need?
+        for count in (10, 100, 1000):
+            queue.train('all', seed, f'maps{count}-s{seed}', f'--map-count {count}')
+    for seed in (1, 2):
+        queue.train('all', seed, f'long-s{seed}', '--steps 100000000')
     out = Path(a.out)
     state = out.with_suffix('.state.json')
     if out.exists() and state.exists():   # a queue recognises the jobs it takes over by their exact command
