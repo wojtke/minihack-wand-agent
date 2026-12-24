@@ -16,6 +16,8 @@ instead (adaptive level mix); the first game of each slot keeps its level.
 """
 import multiprocessing as mp
 import signal
+import sys
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -24,6 +26,22 @@ from .features import obs_dim
 from .native import ALL_LEVELS, KEYS, LEVELS, MAP_LEVEL_NAMES
 
 TRAIN_SEED_LIMIT = 100_000_000
+
+
+@contextmanager
+def without_main_program():
+    """A spawned process first imports the program that started it, here the training with PyTorch: 100 MB more
+    in every game process, which needs only this module. Hide the program while the processes start."""
+    main, hidden = sys.modules['__main__'], {}
+    for name in ('__spec__', '__file__'):
+        if hasattr(main, name):
+            hidden[name] = getattr(main, name)
+            setattr(main, name, None)
+    try:
+        yield
+    finally:
+        for name, value in hidden.items():
+            setattr(main, name, value)
 
 
 class Game:
@@ -131,13 +149,14 @@ class VectorEnv:
             self.groups = [args[i:j] for i, j in zip(bounds[:-1], bounds[1:])]
             ctx = mp.get_context('spawn')
             self.pipes, self.workers = [], []
-            for group in self.groups:
-                parent, child = ctx.Pipe()
-                worker = ctx.Process(target=_worker, args=(child, group), daemon=True)
-                worker.start()
-                child.close()
-                self.pipes.append(parent)
-                self.workers.append(worker)
+            with without_main_program():
+                for group in self.groups:
+                    parent, child = ctx.Pipe()
+                    worker = ctx.Process(target=_worker, args=(child, group), daemon=True)
+                    worker.start()
+                    child.close()
+                    self.pipes.append(parent)
+                    self.workers.append(worker)
         else:
             self.games = [Game(*a) for a in args]
 

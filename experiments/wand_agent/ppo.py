@@ -269,6 +269,24 @@ def ppo_update(model, optimizer, rollout, c, rng, rnd=None, ent_coef=None):
     return result
 
 
+class PackedInputs:
+    """The inputs [T, D] of one game in about a tenth of the memory, without loss: most are exactly 0 or 1.
+    One bit per input says "is 1", another "is something else"; only those others are kept as numbers."""
+
+    def __init__(self, x):
+        other = (x != 0) & (x != 1)
+        self.shape, self.ones, self.other, self.values = x.shape, np.packbits(x == 1), np.packbits(other), x[other]
+
+    def __len__(self):
+        return self.shape[0]
+
+    def unpack(self):
+        size = self.shape[0] * self.shape[1]
+        x = np.unpackbits(self.ones, count=size).astype(np.float32)
+        x[np.flatnonzero(np.unpackbits(self.other, count=size))] = self.values
+        return x.reshape(self.shape)
+
+
 class SelfImitation:
     """Self-Imitation Learning (Oh et al., 2018) on won games only.
 
@@ -304,7 +322,7 @@ class SelfImitation:
             following = game[t][2] + self.gamma * following
             returns[t] = following
         buffer = self.levels.setdefault(level, dict(games=deque(), size=0, flat=None))
-        buffer['games'].append((np.stack([g[0] for g in game]), np.array([g[1] for g in game]), returns))
+        buffer['games'].append((PackedInputs(np.stack([g[0] for g in game])), np.array([g[1] for g in game]), returns))
         buffer['size'] += len(game)
         buffer['flat'] = None
         self.wins += 1
@@ -319,7 +337,7 @@ class SelfImitation:
         parts = []
         for buffer, share in zip(self.levels.values(), np.array_split(np.arange(batch), len(self.levels))):
             if buffer['flat'] is None:  # joined again only after this level's buffer changed
-                buffer['flat'] = tuple(np.concatenate([g[k] for g in buffer['games']]) for k in range(3))
+                buffer['flat'] = tuple(np.concatenate([g[k].unpack() if k == 0 else g[k] for g in buffer['games']]) for k in range(3))
             index = rng.integers(0, len(buffer['flat'][0]), len(share))
             parts.append([x[index] for x in buffer['flat']])
         return tuple(torch.from_numpy(np.concatenate(x)) for x in zip(*parts))
@@ -345,7 +363,7 @@ class SelfImitation:
                 game = stored[int(rng.integers(len(stored)))]
                 drawn.append(game)
                 taken += len(game[0])
-            games += [(*game, 1.0 / (len(self.levels) * taken)) for game in drawn]
+            games += [(game[0].unpack(), *game[1:], 1.0 / (len(self.levels) * taken)) for game in drawn]
         return games
 
 

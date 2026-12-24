@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from wand_agent.agents import PPOAgent, load_agent
 from wand_agent.env import AgentEnv
 from wand_agent.features import DIM, PublicMemory
 from wand_agent.native import ALL_LEVELS, KEYS
-from wand_agent.ppo import (ActorCritic, SelfImitation, check_config, compute_gae, entropy_coef, level_mix, load_model,
+from wand_agent.ppo import (ActorCritic, PackedInputs, SelfImitation, check_config, compute_gae, entropy_coef, level_mix, load_model,
                             length_groups, pad_games, ppo_update, save_model, sil_update)
 from wand_agent.rnd import RND, RunningMeanStd
 
@@ -411,6 +412,42 @@ class TrainingSmokeTests(unittest.TestCase):
             refused = train('third', '--init-from', str(start), '--lstm', '8')
             self.assertEqual(refused.returncode, 2)
             self.assertIn('differs', refused.stderr)
+
+
+class PackedInputsTests(unittest.TestCase):
+    def test_nothing_is_lost(self):
+        """Won games are stored packed; the learner must get back exactly the same inputs."""
+        rng = np.random.default_rng(0)
+        for shape in ((1, 591), (37, 591), (5, 3)):
+            x = rng.choice(np.array([0, 0, 0, 1, 0.37, -1, 2.5e-7, 1e9], np.float32), size=shape)
+            packed = PackedInputs(x)
+            back = packed.unpack()
+            self.assertEqual((back.dtype, len(packed)), (np.float32, shape[0]))
+            np.testing.assert_array_equal(back, x)
+
+
+class LightWorkerTests(unittest.TestCase):
+    def test_game_processes_do_not_load_the_training_program(self):
+        """Otherwise each of them loads PyTorch: 100 MB per process."""
+        code = """if True:
+            import subprocess, sys
+            from wand_agent import ppo
+            from wand_agent.vector import VectorEnv
+            if __name__ == '__main__':
+                with VectorEnv(('Easy', 'Medium'), workers=2) as games:
+                    games.reset()
+                    for worker in games.workers:
+                        files = subprocess.run(['lsof', '-p', str(worker.pid)], capture_output=True, text=True).stdout
+                        assert 'nle' in files, files
+                        print('torch' in files.lower())
+                import __main__
+                print(__main__.__file__)"""
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder, 'program.py')
+            script.write_text(code.replace('if True:\n            ', '').replace('\n            ', '\n'))
+            out = subprocess.run([sys.executable, '-W', 'ignore', str(script)], capture_output=True, text=True, timeout=100,
+                                 env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1])})
+        self.assertEqual(out.stdout.split(), ['False', 'False', str(script)], out.stderr[-2000:])
 
 
 if __name__ == '__main__':
