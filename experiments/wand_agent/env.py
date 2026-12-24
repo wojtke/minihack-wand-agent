@@ -132,6 +132,14 @@ class AgentEnv:
         self.active = True
         return self.memory.encode(self.raw)
 
+    def pay(self, **rewards):
+        """Change the training rewards in the middle of a game: a planner's copies of a game are paid like training."""
+        for name, value in rewards.items():
+            if not hasattr(self, name):
+                raise ValueError(f'Unknown reward {name!r}')
+            setattr(self, name, value)
+        self.has_wand, self.items, self.potential = has_wand(self.raw), inventory_count(self.raw), self._potential()
+
     def _potential(self):
         return self.align_bonus * float(self.has_wand and aligned(self.raw)) if self.align_bonus else 0.0
 
@@ -183,7 +191,7 @@ class AgentEnv:
             self.potential = potential
         if done and info['end_status'].name == 'DEATH':
             shaping -= self.death_penalty
-        if self.kill_bonus and not self.killed and 'You kill' in text(self.raw['message']):
+        if not self.killed and 'You kill' in text(self.raw['message']):
             self.killed = True
             shaping += self.kill_bonus
         if self.waste_penalty and not done:

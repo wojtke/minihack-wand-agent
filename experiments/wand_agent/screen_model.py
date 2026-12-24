@@ -585,10 +585,12 @@ class ScreenModel(nn.Module):
 class Root:
     """What the planner knows about one real game right now; imagined games start here."""
 
-    def __init__(self, scene, raw, memory, elapsed, state, logits, values, hidden=(), guesses=None):
+    def __init__(self, scene, raw, memory, elapsed, state, logits, values, hidden=(), guesses=None, killed=False):
         """state, logits, values: the agent's network after it saw this screen (state: None without memory).
-        hidden: monsters out of sight, each with .places [guesses, 2] and .still; guesses: where the wand may be."""
+        hidden: monsters out of sight, each with .places [guesses, 2] and .still; guesses: where the wand may be;
+        killed: the player has killed a monster in this game (training pays only for the first one)."""
         self.scene, self.elapsed, self.state, self.logits, self.values = scene, elapsed, state, logits, values
+        self.killed = killed
         self.hidden, self.guesses = hidden, guesses
         self.visits, self.on_item, self.text = memory.visits, memory.on_item, memory.text
         items = set(map(int, raw['inv_letters'][raw['inv_letters'] != 0]))
@@ -621,7 +623,7 @@ class Dream:
         if roots[0].state is not None:
             index = torch.from_numpy(np.asarray(start))
             self.state = tuple(torch.cat([r.state[k] for r in roots], 1)[:, index] for k in (0, 1))
-        self.killed, self.over, self.won = (np.zeros(self.n, bool) for _ in range(3))
+        self.killed, self.over, self.won = pick('killed', bool), np.zeros(self.n, bool), np.zeros(self.n, bool)
         self.weight = np.ones(self.n)
         self.rows = np.arange(self.n)
         self.dice = self.rows if dice is None else np.asarray(dice)

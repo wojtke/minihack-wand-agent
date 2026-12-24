@@ -24,8 +24,10 @@ As a player for evaluate and the tools:
     plan:agent=runs/x/latest.npz,model=runs/models/x.npz,copies=4,horizon=60
 """
 # // START GENAI — Claude, 24.12.2026
+import json
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -36,6 +38,8 @@ from .screen_model import (FAR, FIRE, MOVES, NO_PROMPT, NO_WAY, PICKUP, STAIRS, 
                            Scenes, ScreenModel, Tracker, Ways, approach, edge_of_known, follow, in_sight, look_around,
                            monsters_in_view, steps_to)
 
+# What training pays besides the game's own reward; the agent's critic counts in these units.
+REWARDS = dict(visit_bonus=0.01, bonus_cap=4.0, wand_bonus=0.5, death_penalty=1.0, kill_bonus=0.5, frozen_penalty=0.01, drop_penalty=0.05)
 AGENT, WALK, STEP, SHOT = range(4)
 KINDS = ('agent', 'walk', 'step', 'zap')
 
@@ -122,8 +126,9 @@ def imagine(game, plans, rows, horizon, gamma, rng):
 class RealCopy:
     """One copy of the real game, in a child process, with new dice; the interface of Dream for one row."""
 
-    def __init__(self, policy, player, seed):
+    def __init__(self, policy, player, seed, rewards=REWARDS):
         self.policy, self.env, self.tracker = policy, player.env, player.tracker
+        self.env.pay(**rewards)
         rng = np.random.default_rng(seed)
         self.env.native.unwrapped.nethack.set_current_seeds(int(rng.integers(2**31)), int(rng.integers(2**31)), False)
         self.state, self.logits, self.values = player.root.state, player.root.logits[None], player.root.values[None]
@@ -254,7 +259,7 @@ class PlanningAgent:
     share one batch."""
 
     def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, search=12, gamma=0.99,
-                 parallel=2, width=8, safe=0, seed=0):
+                 parallel=2, width=8, safe=0, rewards=REWARDS, seed=0):
         if policy.meta['n_actions'] != 11:
             raise ValueError('Planning needs an agent with the 11 native inputs')
         self.policy, self.source = policy, source   # source: a ScreenModel, 'real', 'rule' or 'none'
@@ -262,6 +267,7 @@ class PlanningAgent:
         self.copies, self.horizon, self.every = copies, horizon, every
         self.squares, self.margin, self.doubt, self.gamma, self.parallel, self.width = squares, margin, doubt, gamma, parallel, width
         self.search = search   # copies per plan while the wand has not been found, each with its own guess of the place; 0: no guesses
+        self.rewards = rewards # of the agent's training, for copies of the real game
         self.safe = safe       # 1: on a map that the planner cannot handle, play on as the agent and count it (totals['failed'])
         self.macro = False
         self.on_item, self.text = layout(policy.meta['obs_dim'])
@@ -345,7 +351,8 @@ class PlanningAgent:
 
     def _prepare(self, p, logits, value):
         """Everything known now, from which the imagined games start."""
-        p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits, value, p.hidden, self.guesses(p))
+        p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits, value, p.hidden, self.guesses(p),
+                      p.env.killed)
         return p.root
 
     def _try(self, job, *args):
@@ -490,7 +497,7 @@ class PlanningAgent:
                 if child == 0:
                     try:
                         os.close(read)
-                        game = RealCopy(self.policy, players[start[i]], seeds[i])
+                        game = RealCopy(self.policy, players[start[i]], seeds[i], self.rewards)
                         score = imagine(game, [plans[rows[i]]], np.zeros(1, int), self.horizon, self.gamma,
                                         np.random.default_rng(seeds[i]))
                         os.write(write, np.float64(score[0]).tobytes())
@@ -521,7 +528,10 @@ def parse(spec):
 def load(spec, seed=0):
     from .ppo import load_model
     settings = parse(spec)
-    policy, model = load_model(settings.pop('agent')), settings.pop('model', 'none')
+    agent, model = settings.pop('agent'), settings.pop('model', 'none')
     source = model if model in ('real', 'rule', 'none') else ScreenModel.load(model)
-    return PlanningAgent(policy, source, **{'seed': seed, **settings})
+    config = Path(agent).parent / 'config.json'   # of the training run
+    trained = json.loads(config.read_text()) if config.exists() else {}
+    rewards = {name: trained.get(name, value) for name, value in REWARDS.items()}
+    return PlanningAgent(load_model(agent), source, **{'rewards': rewards, 'seed': seed, **settings})
 # // END GENAI

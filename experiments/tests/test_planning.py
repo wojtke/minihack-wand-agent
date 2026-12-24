@@ -11,7 +11,7 @@ from wand_agent.env import AgentEnv
 from wand_agent.features import MONSTER, encode_message, obs_dim
 from wand_agent.maps import MapSpec
 from wand_agent.native import text
-from wand_agent.planning import (AGENT, SHOT, STEP, WALK, Execution, Plan, Player, PlanningAgent, imagine, parse)
+from wand_agent.planning import (AGENT, SHOT, STEP, WALK, Execution, Plan, Player, PlanningAgent, RealCopy, imagine, parse)
 from wand_agent.ppo import ActorCritic, save_model
 from wand_agent.screen_model import (DARK_STEPS, FAR, FIRE, FLOOR, MOVES, PICKUP, PLACE_INPUTS, UNKNOWN, WALL, ZAP, H, W, Dream, GameRecord, Guesses,
                                      Places, Root, Scenes, ScreenModel, Tracker, Ways, approach, bounce_inputs, check,
@@ -527,6 +527,38 @@ class PlanTests(unittest.TestCase):
             obs, _, done, _ = env.step(agent.act(obs))
             env.has_wand = any(b'wand' in bytes(r) for r in env.raw['inv_strs'])
         self.assertTrue(env.has_wand)
+        env.close()
+
+    def test_after_the_kill_the_rule_goes_to_the_stairs_in_evaluation_too(self):
+        """Until 24.12 only games with a kill bonus noticed the kill, so the rule played worse than it should."""
+        env = AgentEnv(hall(monster=(9, 2), wand=(2, 2), asleep=True), text=True)
+        env.reset(3)
+        player, keys, agent = Player(env, None), 'kljhunby,zf', PlanningAgent(policy(), 'rule')
+        player.look()
+        for key in 'l,' + 4 * 'zfl':
+            if env.killed:
+                break
+            self.assertIsNot(agent.rule(player).target, None) if not player.scene.wand[0] else self.assertEqual(agent.rule(player).kind, AGENT)
+            env.step(keys.index(key))
+            player.look()
+        self.assertTrue(env.killed)
+        s, plan = player.scene, agent.rule(player)
+        self.assertEqual((plan.kind, plan.target), (WALK, (int(s.ex[0, 0]), int(s.ey[0, 0]))))
+        self.assertEqual(env.shaping_total, 0)
+        root = Root(s, env.raw, env.memory, env.elapsed, policy().initial_state(1), np.zeros(11), 0.0, killed=env.killed)
+        self.assertTrue(Dream(ScreenModel(), policy(), [root], np.zeros(2, int), np.random.default_rng(0)).killed.all())
+        env.close()
+
+    def test_copies_of_the_real_game_are_paid_like_training(self):
+        env, net = AgentEnv(hall(monster=(9, 2), wand=(2, 2), asleep=True), text=True), policy()
+        env.reset(3)
+        player = Player(env, net.initial_state(1))
+        player.look()
+        player.root = Root(player.scene, env.raw, env.memory, 0, player.state, np.zeros(11), np.zeros(1)[0])
+        copy = RealCopy(net, player, 5)
+        step, pick = copy.step([1]), copy.step([8])               # l: onto the wand; pick it up
+        self.assertAlmostEqual(float(step[0]), 0.01)              # a new square
+        self.assertAlmostEqual(float(pick[0]), 0.5)
         env.close()
 
     def test_games_side_by_side_equal_games_one_by_one_without_chance(self):
