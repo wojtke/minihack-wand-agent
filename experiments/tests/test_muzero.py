@@ -125,10 +125,10 @@ class LearningTests(unittest.TestCase):
         ends = actions == 3
         roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=t(np.vstack([np.ones((1, n), bool), ends[:-1]])),
                     actions=t(actions), rewards=t((actions == 2).astype(np.float32)), ends=t(ends),
-                    policy=torch.full((steps, n, 4), 0.25), returns=torch.zeros(steps, n),
+                    policy=torch.full((steps, n, 4), 0.25), returns=torch.zeros(steps, n), advantages=torch.zeros(steps, n),
                     state=(torch.zeros(n, 8), torch.zeros(n, 8)))
         optimizer = torch.optim.Adam(net.parameters(), 3e-3)
-        c = dict(unroll=4, unroll_share=1.0, rng=rng)
+        c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=0)
         first = {k: float(v) for k, v in losses(net, draw([roll], n, rng), c).items()}
         for _ in range(150):
             out = losses(net, draw([roll], n, rng), c)
@@ -158,10 +158,38 @@ class LearningTests(unittest.TestCase):
             self.assertTrue(torch.equal(value, agent[name]), name)
         self.assertTrue(all(q.grad is None for q in net.agent.parameters()))
 
+    def test_the_policy_gradient_learns_what_the_search_does_not_know(self):
+        """Input 2 brought more than expected, input 1 less; the search found all inputs equal."""
+        steps, n, t = 32, 8, torch.from_numpy
+        chances = {}
+        for gradient in (0, 1):
+            rng, net = np.random.default_rng(0), small_net()
+            actions = rng.integers(4, size=(steps, n))
+            roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=torch.zeros(steps, n, dtype=torch.bool),
+                        actions=t(actions), rewards=torch.zeros(steps, n), ends=torch.zeros(steps, n, dtype=torch.bool),
+                        policy=torch.full((steps, n, 4), 0.25), returns=torch.zeros(steps, n),
+                        advantages=t(np.select([actions == 2, actions == 1], [1., -1.], 0.).astype(np.float32)),
+                        state=(torch.zeros(n, 8), torch.zeros(n, 8)))
+            c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=gradient, clip_coef=0.2, ent_coef=0.01)
+            optimizer = torch.optim.Adam(net.parameters(), 3e-3)
+            for _ in range(60):
+                out = losses(net, draw([roll], n, rng), c)
+                self.assertEqual('gradient' in out, bool(gradient))
+                optimizer.zero_grad()
+                sum(out.values()).backward()
+                optimizer.step()
+            with torch.no_grad():
+                _, h, _ = net.observe(roll['obs'], tuple(x[None] for x in roll['state']), roll['first'])
+                chances[gradient] = net.predict(h)[0].softmax(-1).mean((0, 1))
+        self.assertLess(float((chances[0] - 0.25).abs().max()), 0.03)
+        self.assertGreater(float(chances[1][2]), 0.27)
+        self.assertLess(float(chances[1][1]), 0.23)
+        self.assertLess(float(chances[1][2]), 0.35)   # clipped: one batch moves the policy only so far
+
     def test_run_from_a_given_agent_teaches_the_model_first(self):
         with tempfile.TemporaryDirectory() as folder:
             c = {**TASK, **json.loads((ROOT / 'configs' / 'ppo-memory.json').read_text()), **DEFAULTS}
-            c.update(lstm=16, num_steps=16, columns=4, updates=2, simulations=4, seed=0, width=32, model_updates=5)
+            c.update(lstm=16, num_steps=16, columns=4, updates=2, simulations=4, seed=0, width=32, model_updates=5, gradient=1.0)
             envs = make_envs(c)
             batch, agent = 16 * envs.num_envs, ActorCritic(envs.obs_dim, envs.n_actions, c['hidden'], c['activation'], True, 16, 1)
             envs.close()
@@ -172,6 +200,7 @@ class LearningTests(unittest.TestCase):
             self.assertEqual([r['model_only'] for r in rows], [True, True, False, False])
             self.assertEqual(['reward' in r for r in rows], [False, True, True, True])
             self.assertEqual(['policy' in r for r in rows], [False, False, True, True])
+            self.assertEqual(['gradient' in r for r in rows], [False, False, True, True])
             self.assertFalse(torch.equal(net.agent.actor.weight, given))
             first = load(Path(folder, f'step-{2 * batch:09d}.npz'))   # saved after the model has learned
             self.assertTrue(torch.equal(first.agent.actor.weight, given))

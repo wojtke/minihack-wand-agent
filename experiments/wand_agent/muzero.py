@@ -19,6 +19,10 @@ from recent games. Imagined and real steps are compared for `unroll` steps ahead
   value   towards the return that followed (lambda-return, as the critic in PPO)
   reward, end of the game   towards what happened
   features of the next screen   towards the features of the real one ("consistency", EfficientZero)
+With --gradient 1 the policy also learns from what really happened, by PPO's clipped policy gradient. This is the
+idea of Muesli (Hessel et al., 2021): the search compares inputs that were not played but is only as good as the
+model; the gradient knows the truth, but only about the input that was played. --simulations 0 --gradient 1 is the
+control: the same learning without any search.
 
 The games are split into two groups that take turns: one steps in other processes while the search
 works for the other. `copies` = parallel games per entry of `games`.
@@ -305,10 +309,16 @@ def unroll(net, start, actions, rewards, ends, features, policy, returns):
 
 
 def losses(net, batch, c):
-    """batch: dict of [T, N] tensors (obs, first, actions, rewards, ends, policy, returns) and state, the memory before it."""
+    """batch: dict of [T, N] tensors (obs, first, actions, rewards, ends, policy, advantages, returns) and state, the memory before it."""
     e, h, m = net.observe(batch['obs'], batch['state'], batch['first'])
     logits, values = net.predict(h)
     out = dict(policy=cross_entropy(batch['policy'], logits).mean(), value=0.5 * ((values - batch['returns']) ** 2).mean())
+    if c['gradient']:
+        # The improved policy has chosen the input, so it is the "old policy" of PPO.
+        log_p, played = logits.log_softmax(-1), batch['actions'][..., None]
+        ratio = (log_p.gather(-1, played) - batch['policy'].clamp(min=1e-6).log().gather(-1, played))[..., 0].exp()
+        gain = torch.minimum(ratio * batch['advantages'], ratio.clamp(1 - c['clip_coef'], 1 + c['clip_coef']) * batch['advantages'])
+        out['gradient'] = -(gain - c['ent_coef'] * (log_p.exp() * log_p).sum(-1)).mean()
     # Unroll the model from a part of the real steps, all at once.
     steps, n = batch['actions'].shape
     k = c['unroll']
@@ -383,7 +393,7 @@ def teach_model(net, lessons, updates, c, rng, batch=512):
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
                 num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
-                max_grad_norm=1.0, save_every=500_000, log_every=10, keep_lessons=0)
+                gradient=0.0, max_grad_norm=1.0, save_every=500_000, log_every=10, keep_lessons=0)
 
 
 def main():
@@ -527,8 +537,9 @@ def train(c, out, agent=None):
                 global_step += batch_size
                 last = np.concatenate([fast.observe(g.obs, g.h, g.m)[2] for g in groups])
                 roll = {k: tuple(map(torch.from_numpy, v)) if k == 'state' else torch.from_numpy(v) for k, v in roll.items()}
-                roll['returns'] = compute_gae(roll['rewards'], roll['values'], roll['ends'], torch.from_numpy(last), gamma,
-                                              c['gae_lambda'])[1]
+                gained, roll['returns'] = compute_gae(roll['rewards'], roll['values'], roll['ends'], torch.from_numpy(last), gamma,
+                                                      c['gae_lambda'])
+                roll['advantages'] = (gained - gained.mean()) / (gained.std() + 1e-8)
                 if model_only:
                     lessons.add(net, roll)
                 else:
@@ -546,7 +557,7 @@ def train(c, out, agent=None):
                     lessons = None
                 for _ in range(0 if model_only else c['updates']):
                     out_losses = losses(net, draw(replay, c['columns'], rng), settings)
-                    loss = sum(WEIGHTS[name] * value for name, value in out_losses.items())
+                    loss = sum({**WEIGHTS, 'gradient': c['gradient']}[name] * value for name, value in out_losses.items())
                     optimizer.zero_grad()
                     loss.backward()
                     if not torch.isfinite(loss):
@@ -585,7 +596,7 @@ def draw(replay, columns, rng):
     """Whole game columns from recent rollouts, joined side by side."""
     picks = [(replay[int(rng.integers(len(replay)))], int(rng.integers(replay[0]['actions'].shape[1]))) for _ in range(columns)]
     join = lambda key: torch.stack([r[key][:, i] for r, i in picks], 1)
-    batch = {key: join(key) for key in ('obs', 'first', 'actions', 'rewards', 'ends', 'policy', 'returns')}
+    batch = {key: join(key) for key in ('obs', 'first', 'actions', 'rewards', 'ends', 'policy', 'advantages', 'returns')}
     batch['state'] = tuple(torch.stack([r['state'][k][i] for r, i in picks])[None] for k in (0, 1))
     return batch
 
