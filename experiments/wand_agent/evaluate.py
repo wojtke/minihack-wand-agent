@@ -20,6 +20,7 @@ from .agents import load_agent
 from .env import AgentEnv
 from .map_pool import prepare
 from .native import ALL_LEVELS, LEVELS, MAP_LEVEL_NAMES
+from .truth import killer
 
 
 def wilson(wins, games):
@@ -33,6 +34,11 @@ def level_name(name):
     if name.partition(':')[0] not in (MAP_LEVEL_NAMES if ':' in name else ALL_LEVELS):
         raise argparse.ArgumentTypeError(f'unknown level {name!r}; choose from {", ".join(ALL_LEVELS)}')
     return name
+
+
+def outcome(env, seed, metrics):
+    """What is kept of a finished game: its metrics and, after a death, what killed the player."""
+    return dict(seed=seed, **metrics, **(dict(killer=killer(env.native)) if metrics['end_status'] == 'DEATH' else {}))
 
 
 def play_games(agent, level, seeds):
@@ -50,7 +56,7 @@ def play_games(agent, level, seeds):
             done = False
             while not done:
                 obs, _, done, metrics = env.step(agent.act(obs))
-            rows.append(dict(seed=seed, **metrics))
+            rows.append(outcome(env, seed, metrics))
     finally:
         env.close()
     return rows

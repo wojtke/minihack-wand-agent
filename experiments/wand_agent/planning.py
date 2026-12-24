@@ -302,6 +302,7 @@ class PlanningAgent:
     def play(self, level, seeds, **options):
         """One game per seed; returns the final metrics of every game, in the order of the seeds."""
         from .env import AgentEnv
+        from .evaluate import outcome
         seeds, results = list(seeds), {}
         envs = [AgentEnv(level, on_item=self.on_item, text=self.text, **options) for _ in range(min(self.width, len(seeds)))]
         waiting, games = list(enumerate(seeds)), []
@@ -313,7 +314,7 @@ class PlanningAgent:
                     player, _, i = game
                     game[1], _, done, metrics = player.env.step(action)
                     if done:
-                        results[i] = dict(seed=seeds[i], **metrics)
+                        results[i] = outcome(player.env, seeds[i], metrics)
                         games.remove(game)
                         if waiting:
                             games.append(self._start(player.env, *waiting.pop(0)))

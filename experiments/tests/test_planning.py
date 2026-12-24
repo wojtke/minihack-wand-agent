@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from wand_agent.env import AgentEnv
+from wand_agent.evaluate import outcome
 from wand_agent.features import MONSTER, encode_message, obs_dim
 from wand_agent.maps import MapSpec
 from wand_agent.native import text
@@ -395,6 +396,22 @@ class Walker(torch.nn.Module):
 
 
 class WandTests(unittest.TestCase):
+    def test_evaluations_note_what_killed_the_player(self):
+        def last(keys, **options):
+            env, i = AgentEnv(hall(**options), text=True), 0
+            env.reset(7)
+            for i, key in enumerate(keys):
+                _, _, done, metrics = env.step('kljhunby,zf'.index(key))
+                if done:
+                    break
+            row = outcome(env, 7, metrics)
+            env.close()
+            return row
+        ray = last('ll,' + 'zfh' * 6, asleep=True, monster=(37, 1), width=40)   # the ray comes back from the wall
+        self.assertEqual((ray['end_status'], ray['killer'], ray['seed']), ('DEATH', 'death ray', 7))
+        self.assertEqual(last('jk' * 20, monster=(4, 2), wand=(9, 1))['killer'], 'minotaur')
+        self.assertNotIn('killer', last('h'))
+
     def test_zaps_and_an_empty_wand_are_counted(self):
         """On 24.12 the planner emptied the wand at a sleeping monster far away and did not notice."""
         env = AgentEnv(hall(monster=(37, 1), wand=(2, 2), width=40, asleep=True), text=True)   # no wall within reach of the ray

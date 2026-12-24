@@ -208,6 +208,15 @@ def player_position(env):
     return ux - 1, uy
 
 
+def killer(env):
+    """What killed the player, in the words of NetHack: 'minotaur', 'death ray' (struct kinfo killer: next, id, format, name)."""
+    lib = ctypes.CDLL(env.unwrapped.nethack.dlpath, mode=os.RTLD_NOLOAD | ctypes.RTLD_GLOBAL)
+    try:
+        return ctypes.string_at(ctypes.addressof(ctypes.c_char.in_dll(lib, 'killer')) + 16, 80).split(b'\0')[0].decode('latin1')
+    finally:
+        _ctypes.dlclose(lib._handle)
+
+
 def check(level, raw):
     chars = raw['chars']
     walls = np.isin(chars, (ord('|'), ord('-')))
