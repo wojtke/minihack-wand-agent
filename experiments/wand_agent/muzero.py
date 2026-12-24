@@ -25,7 +25,8 @@ works for the other. `copies` = parallel games per entry of `games`.
 
 With --init-from the model comes first: the given agent plays `model_steps` real steps, some of them random
 (the model must know what mistakes lead to), and the model alone learns from them in `model_updates` steps.
-Then everything learns. Simulations = 0 is the agent without search.
+Then everything learns. --init-from a MuZero checkpoint goes straight to that second part.
+Simulations = 0 is the agent without search.
 """
 # // START GENAI — Claude, 24.12.2026
 import argparse
@@ -93,10 +94,15 @@ def save(net, path):
     temporary.replace(path)
 
 
-def load(path):
+def is_muzero(path):
     with np.load(path, allow_pickle=False) as data:
-        if str(data['kind']) != 'muzero':
-            raise ValueError(f'{path} is not a MuZero checkpoint')
+        return 'kind' in data.files and str(data['kind']) == 'muzero'
+
+
+def load(path):
+    if not is_muzero(path):
+        raise ValueError(f'{path} is not a MuZero checkpoint')
+    with np.load(path, allow_pickle=False) as data:
         meta = json.loads(str(data['meta']))
         net = MuZeroNet(ActorCritic(**meta['agent']), meta['width'])
         net.load_state_dict({k[2:]: torch.from_numpy(data[k].copy()) for k in data.files if k.startswith('w/')})
@@ -372,7 +378,7 @@ DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unr
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--init-from', type=Path, help='PPO checkpoint to start from; config.json next to it gives the levels and rewards')
+    p.add_argument('--init-from', type=Path, help='PPO or MuZero checkpoint to start from; config.json next to it gives the levels and rewards')
     p.add_argument('--config', type=Path, help='PPO configuration of the task, when there is no --init-from')
     p.add_argument('--steps', type=int, default=10_000_000)
     p.add_argument('--seed', type=int, default=0)
@@ -395,7 +401,10 @@ def main():
     if a.init_from:
         c.update(init_from=str(a.init_from), init_from_sha256=hashlib.sha256(a.init_from.read_bytes()).hexdigest())
     a.out.mkdir(parents=True, exist_ok=False)
-    train(c, a.out, load_model(a.init_from) if a.init_from else None)
+    given = None
+    if a.init_from:
+        given = load(a.init_from) if is_muzero(a.init_from) else load_model(a.init_from)
+    train(c, a.out, given)
 
 
 class Group:
@@ -440,7 +449,10 @@ def train(c, out, agent=None):
     if agent is None:
         agent = ActorCritic(envs.obs_dim, envs.n_actions, c['hidden'], c['activation'], True, c['lstm'], 1)
         c['model_steps'] = 0
-    net = MuZeroNet(agent, c['width']).train()
+    if isinstance(agent, MuZeroNet):
+        net, c['model_steps'] = agent.train(), 0
+    else:
+        net = MuZeroNet(agent, c['width']).train()
     fast = Fast(net)
     (out / 'config.json').write_text(json.dumps(c, indent=2) + '\n')
     optimizer = torch.optim.Adam([dict(params=list(net.agent.parameters()), lr=c['learning_rate']),

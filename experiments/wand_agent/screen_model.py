@@ -219,6 +219,16 @@ def wand_seen(raw, place, memory):
 
 # --- what the screen does not show --------------------------------------------------------
 
+def edge_of_known(terrain, visits):
+    """[H, W] floor squares next to unknown ones where the player has not been yet: from there new squares come into view."""
+    dark = np.zeros((H + 2, W + 2), bool)
+    dark[1:-1, 1:-1] = terrain == UNKNOWN
+    edge = np.zeros((H, W), bool)
+    for dx, dy in MOVES:
+        edge |= dark[1 + dy:H + 1 + dy, 1 + dx:W + 1 + dx]
+    return edge & (terrain == FLOOR) & (visits == 0)
+
+
 def in_sight(s, row, x, y):
     """[n] does the player of scene row[i] see a monster on the square (x[i], y[i])? Yes when no wall or unknown
     square is on the straight line between them; the line is drawn from both ends, as they round differently."""
@@ -366,6 +376,16 @@ def bounce_inputs(s, action):
 BOUNCE_INPUTS = REACH + 2
 
 
+def kill_inputs(s, others):
+    """Does the kill itself win the game? It does in some levels (Easy); in the others the stairs do.
+    others: [B] are more monsters alive."""
+    floor = (s.terrain == FLOOR).sum((1, 2))[s.map]
+    return np.concatenate([one_hot(floor // 8, 16), np.stack([s.exits.any(1), others], 1)], 1).astype(np.float32)
+
+
+KILL_INPUTS = 16 + 2
+
+
 def nearness(s, x, y):
     """[B, 3] living monsters 1, 2 and 3 squares from the square (one that is next to it can hit at once)."""
     distance = np.maximum(np.abs(s.mx - x[:, None]), np.abs(s.my - y[:, None]))
@@ -407,6 +427,7 @@ class ScreenModel(nn.Module):
         self.monster = net(MONSTER_INPUTS, 2 * hidden, len(PATCH))
         self.ray = net(RAY_INPUTS, hidden, 1)
         self.bounce = net(BOUNCE_INPUTS, hidden // 2, 1)
+        self.goal = net(KILL_INPUTS, hidden // 4, 1)
         self.harm = net(HARM_INPUTS, hidden, HP_BINS + 1)
         self.message = net(MESSAGE_INPUTS, hidden, N_MESSAGES)
         self.register_buffer('worth', torch.zeros(len(EVENTS)))
@@ -450,6 +471,7 @@ class Root:
         items = set(map(int, raw['inv_letters'][raw['inv_letters'] != 0]))
         self.items, self.inventory = len(items), np.array([ord(k) in items for k in KEYS], np.float32)
         self.message = encode_message(text(raw['message']))
+        self.edge = edge_of_known(scene.terrain[0], memory.visits)
 
 
 class Dream:
@@ -460,7 +482,11 @@ class Dream:
         that plans are compared under the same luck (default: every row has its own).
 
         A death is not drawn: `weight` holds the chance that the player of each game is still alive, and
-        step() returns expected rewards. The score is the same on average and much less noisy."""
+        step() returns expected rewards. The score is the same on average and much less noisy.
+
+        The model does not know what lies in the dark. So while no wand has been found, an imagined game ends
+        when the player steps to the edge of what has been seen, with the agent's own estimate (critic) of the
+        situation just before: from real games it knows what looking there is worth."""
         self.model, self.policy, self.rng, self.n = model, policy, rng, len(start)
         self.codes, self.worth = model.message_codes(), model.worth.numpy()
         self.s = Scenes.join([r.scene for r in roots]).take(start)
@@ -479,6 +505,8 @@ class Dream:
         self.dice = self.rows if dice is None else np.asarray(dice)
         self.sets = int(self.dice.max(initial=0)) + 1
         self.pace, self.ways = np.cumsum(model.pace.numpy(), 1), {}
+        self.edge = np.stack([r.edge for r in roots])
+        self.explore = True
         self.seen = self.s.alive.copy()
         for i, root in enumerate(roots):   # every imagined game takes one guess for each monster out of sight
             rows = np.nonzero(np.asarray(start) == i)[0]
@@ -531,6 +559,8 @@ class Dream:
                 r, m = r[hit], m[hit]
                 s.alive[r, m] = False
                 killed[r] = True
+                if killed.any():
+                    success |= killed & self._yes(run(self.model.goal, kill_inputs(s, s.alive.any(1)))[:, 0])
             death = np.where(zapped, 1 / (1 + np.exp(-run(self.model.bounce, bounce_inputs(s, action))[:, 0])), 0)
         # The player's step.
         step = MOVES[np.minimum(action, 7)] * moved[:, None]
@@ -543,6 +573,7 @@ class Dream:
             s.wand = s.wand | wand
             self.items = self.items + under.any(1)
             self.inventory[wand, FIRE] = 1.   # the wand gets the letter f
+        looks = moved & self.edge[s.map, s.y, s.x] & ~s.wand & ~(s.present & s.is_wand).any(1) if self.explore else np.zeros(self.n, bool)
         near = nearness(s, s.x, s.y)
         # The monsters' step.
         if (s.alive & time[:, None]).any():
@@ -574,8 +605,8 @@ class Dream:
         new = moved & (self.visits[self.rows, s.y, s.x] == 0) & ~success
         none = np.zeros(self.n, bool)
         worth = self.worth
-        alive = np.stack([time, live & ~time, success, none, wand, killed & ~self.killed, new, none], 1) @ worth
-        reward = self.weight * ((1 - death) * alive + death * worth[EVENTS.index('death')])
+        alive = np.stack([time, live & ~time, success, none, wand, killed & ~self.killed & ~success, new, none], 1) @ worth
+        reward = self.weight * np.where(looks, self.values, (1 - death) * alive + death * worth[EVENTS.index('death')])
         self.weight = self.weight * (1 - death)
         self.killed |= killed
         # The next screen.
@@ -590,7 +621,7 @@ class Dream:
             s.object_at(*here)[:, 0], s.exit_at(*here)[:, 0]))
         self.elapsed = self.elapsed + 1
         self.won |= success
-        self.over |= success | (self.weight < 0.01)
+        self.over |= success | looks | (self.weight < 0.01)
         self._observe(action, previous_mode, self.codes[self._sample(message)])
         return np.where(live, reward, 0.0)
 
@@ -658,7 +689,7 @@ class Dream:
 
 # --- learning from real games --------------------------------------------------------------
 
-NETWORKS = ('player', 'monster', 'ray', 'bounce', 'harm', 'message', 'worth')
+NETWORKS = ('player', 'monster', 'ray', 'bounce', 'goal', 'harm', 'message', 'worth')
 
 
 class GameRecord:
@@ -704,29 +735,33 @@ class GameRecord:
         died = np.array([r['ending'] == 'DEATH' for r in self.steps])
         get = lambda key: np.array([bool(r.get(key, False)) for r in self.steps])
         time, picked, kills = get('time') | won | died, get('picked'), get('kill_message')
+        zapped = s.wand & (s.mode == DIRECTION) & (s.command == 1) & (action < 8) & time
+        slain, arrived = won & zapped, won & ~zapped                    # won by the kill itself, or on the stairs
         step = np.where((action < 8)[:, None], MOVES[np.minimum(action, 7)], 0)
         tx, ty = s.x + step[:, 0], s.y + step[:, 1]
         # After a death the screen is gone: the last step is taken to succeed when nothing is in its way.
         free = (s.ground(tx, ty) == FLOOR) & ~s.monster_at(tx[:, None], ty[:, None])[:, 0] & (s.mode == NO_PROMPT)
-        x2, y2 = np.where(free | won, tx, s.x), np.where(free | won, ty, s.y)
+        x2, y2 = np.where(free | arrived, tx, s.x), np.where(free | arrived, ty, s.y)
         later = self.scenes[1:]
         x2[kept], y2[kept] = [q.x[0] for q in later], [q.y[0] for q in later]
         mode, hp = np.zeros(n, int), np.zeros(n)
         mode[kept], hp[kept] = [q.mode[0] for q in later], [q.hp[0] for q in later]
         moved = (action < 8) & (x2 == tx) & (y2 == ty) & (step != 0).any(1)
-        zapped = s.wand & (s.mode == DIRECTION) & (s.command == 1) & (action < 8) & time
         inputs = player_inputs(s, action)
-        out = dict(player=(inputs[~died], np.stack([moved, time, picked, won, mode], 1)[~died]))
+        out = dict(player=(inputs[~died], np.stack([moved, time, picked, arrived, mode], 1)[~died]))
         near = nearness(s, x2, y2)
         out['harm'] = (harm_inputs(s.hp, near, time)[~zapped & ~won], hp_bin(hp)[~zapped & ~won])
         # Zaps: who was hit, and did the ray come back? Not asked when a monster next to us may be the killer.
-        clear = zapped & (near[:, :2].sum(1) == 0) & ~won
+        clear = zapped & (near[:, :2].sum(1) == 0)
         out['bounce'] = (bounce_inputs(s, action)[clear], died[clear])
         which, x = ray_inputs(s, action)
-        use = (zapped & kept)[which[:, 0]]
-        gone = np.array([kills[r] and (int(s.mx[r, m]), int(s.my[r, m])) not in self.steps[r]['match']
+        others = s.alive.sum(1) > 1
+        use = (zapped & kept | slain & ~others)[which[:, 0]]
+        gone = np.array([slain[r] or kills[r] and (int(s.mx[r, m]), int(s.my[r, m])) not in self.steps[r]['match']
                          for r, m in which[use]], bool)
         out['ray'] = (x[use], gone)
+        kill = zapped & (kept & kills | slain)
+        out['goal'] = (kill_inputs(s, others)[kill], slain[kill])
         # Where every monster went that was in view before and after.
         which, x, offsets = monster_inputs(s, x2, y2)
         rows, squares = [], []
@@ -786,7 +821,8 @@ def yes_no_loss(out, y):
     return F.binary_cross_entropy_with_logits(out[:, 0], y.float())
 
 
-LOSSES = dict(player=player_loss, monster=class_loss, ray=yes_no_loss, bounce=yes_no_loss, harm=class_loss, message=class_loss)
+LOSSES = dict(player=player_loss, monster=class_loss, ray=yes_no_loss, bounce=yes_no_loss, goal=yes_no_loss, harm=class_loss,
+              message=class_loss)
 
 
 def learn(lessons, seed=0, steps=6000, hidden=64):
@@ -831,7 +867,7 @@ def check(model, lessons):
         out['monster_right_square'] = float(np.mean(z.argmax(1).numpy() == y))
         out['monster_chance_of_true_square'] = float(z.softmax(1)[torch.arange(len(y)), torch.from_numpy(y)].mean())
         out['monster_stays'] = float(np.mean(y == len(PATCH) // 2))
-    for name in ('ray', 'bounce'):
+    for name in ('ray', 'bounce', 'goal'):
         if len(lessons[name][0]):
             z, y = run(name)[:, 0], np.asarray(lessons[name][1])
             out[name] = float(np.mean((z > 0) == y))
@@ -857,7 +893,7 @@ def merge(parts):
         elif pairs:
             out[name] = tuple(np.concatenate(column) for column in zip(*pairs))
         else:
-            size = dict(ray=RAY_INPUTS, bounce=BOUNCE_INPUTS, monster=MONSTER_INPUTS).get(name, 1)
+            size = dict(ray=RAY_INPUTS, bounce=BOUNCE_INPUTS, monster=MONSTER_INPUTS, goal=KILL_INPUTS).get(name, 1)
             out[name] = (np.zeros((0, size), np.float32), np.zeros(0, int))
     return out
 

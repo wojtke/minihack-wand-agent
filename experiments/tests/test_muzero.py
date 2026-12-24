@@ -175,6 +175,10 @@ class LearningTests(unittest.TestCase):
             self.assertFalse(torch.equal(net.agent.actor.weight, given))
             first = load(Path(folder, f'step-{2 * batch:09d}.npz'))   # saved after the model has learned
             self.assertTrue(torch.equal(first.agent.actor.weight, given))
+        with tempfile.TemporaryDirectory() as folder:   # from a MuZero network: no model phase
+            c.update(model_steps=2 * batch, steps=batch)
+            train(c, Path(folder), first)
+            self.assertFalse(json.loads(Path(folder, 'metrics.jsonl').read_text().splitlines()[0])['model_only'])
 
     def test_short_run_on_the_memory_task(self):
         with tempfile.TemporaryDirectory() as folder:

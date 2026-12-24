@@ -18,6 +18,7 @@ import torch
 
 from .agents import load_agent
 from .env import AgentEnv
+from .map_pool import prepare
 from .native import ALL_LEVELS, LEVELS, MAP_LEVEL_NAMES
 
 
@@ -36,6 +37,8 @@ def level_name(name):
 
 def play_games(agent, level, seeds):
     """Play one game per seed with native reward only; return per-game metrics."""
+    if isinstance(level, str) and level.partition(':')[0] in MAP_LEVEL_NAMES:
+        prepare(level, seeds)
     if hasattr(agent, 'play'):   # a planner plays several games side by side
         return agent.play(level, seeds)
     env = AgentEnv(level, macro=agent.macro, on_item=agent.on_item, text=getattr(agent, 'text', False))

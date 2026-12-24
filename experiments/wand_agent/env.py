@@ -49,7 +49,7 @@ import numpy as np
 from nle import nethack
 
 from .features import MONSTER, PublicMemory
-from .map_pool import MapPool, compile_levels, install
+from .map_pool import MapPool, compile_levels, install, prepared
 from .native import HORIZONS, KEYS, MAP_LEVEL_NAMES, make_env, text
 from .terminal import FinalObservation
 
@@ -114,7 +114,7 @@ class AgentEnv:
             return self.pools[self.level][seed]
         from .maps import map_for
         self.spec = map_for(self.level, seed, self.mirror_maps)
-        return compile_levels([self.spec.to_des()])[0]
+        return prepared(self.level, seed, self.mirror_maps) or compile_levels([self.spec.to_des()])[0]
 
     def reset(self, seed):
         if self.map_level:

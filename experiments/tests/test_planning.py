@@ -158,6 +158,56 @@ class LearningTests(unittest.TestCase):
         self.assertLess(walls / moves, 0.04)   # a model from so few games walks through a wall now and then
 
 
+    def test_imagined_games_stop_where_something_new_would_be_seen(self):
+        """The wand of Peek4 lies in a dark room: a game that goes on in the dark could never be won."""
+        net, rng, env = policy(), np.random.default_rng(3), AgentEnv('Peek4', text=True)
+        env.reset(5)
+        player = Player(env, net.initial_state(1))
+        player.look()
+        s, terrain = player.scene, player.scene.terrain[0]
+        root = Root(s, env.raw, env.memory, 0, net.initial_state(1), np.zeros(11), 0.0)
+        reach = steps_to(terrain, (int(s.x[0]), int(s.y[0])))
+        self.assertFalse(root.edge[s.y[0], s.x[0]])                # we stand there already
+        near = np.where(root.edge, reach, 9999)
+        y, x = np.unravel_index(near.argmin(), near.shape)
+        self.assertLess(near[y, x], 40)
+        for wand in (False, True):
+            dream = Dream(self.model, net, [root], np.zeros(8, int), rng)
+            dream.s.wand[:] = wand
+            walk, ended = Execution([Plan(WALK, (x, y), steps_to(terrain, (x, y)))], np.zeros(8, int)), 0
+            for _ in range(int(near[y, x]) + 10):
+                over, value = dream.over.copy(), dream.weight * dream.values
+                reward = dream.step(walk.actions(dream.s, dream.logits.argmax(1)))
+                for i in np.nonzero(dream.over & ~over & (dream.weight > 0.01) & ~dream.won)[0]:
+                    self.assertTrue(root.edge[dream.s.y[i], dream.s.x[i]])
+                    self.assertAlmostEqual(reward[i], value[i], places=5)
+                    ended += 1
+            self.assertEqual(ended > 4, not wand)                  # with the wand in hand the search is over
+        env.close()
+
+
+    def test_a_kill_that_wins_teaches_the_ray_and_the_goal(self):
+        """In Easy the kill is the goal. Before 24.12 it was taught as "the step reached the stairs", so that in imagined
+        games every second zap won, even at a monster far away."""
+        env, keys = AgentEnv('Easy', text=True), 'kljhunby,zf'
+        for seed in range(300, 330):
+            env.reset(seed)
+            record, done = GameRecord(env), False
+            for key in 'zfl' * 2:
+                _, reward, done, info = env.step(keys.index(key))
+                record.add(env, keys.index(key), reward, done, info)
+                if done:
+                    break
+            if done and info['success']:
+                break
+        env.close()
+        self.assertTrue(info['success'])
+        lessons = record.lessons()
+        self.assertEqual(lessons['player'][1][-1, [0, 3]].tolist(), [0, 0])   # did not move, did not reach the stairs
+        self.assertTrue(lessons['ray'][1][-1] and lessons['goal'][1][-1])
+        self.assertFalse(lessons['bounce'][1][-1])
+
+
 PACE = np.array([[0., 1., 0.]] * 5)   # every monster: one square per turn
 
 

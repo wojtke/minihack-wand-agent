@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from wand_agent.env import AgentEnv
-from wand_agent.map_pool import MapPool, archive, compile_levels, install
+from wand_agent.map_pool import MapPool, archive, compile_levels, install, prepare, prepared
 from wand_agent.maps import map_for
 from wand_agent.native import MAP_LEVEL_NAMES
 
@@ -95,6 +95,17 @@ class MapPoolTests(unittest.TestCase):
                 shared.set_level('Pro')
         finally:
             shared.close()
+
+    def test_prepared_maps_are_the_same_maps(self):
+        level, seeds = 'Peek4:race=1', [100000003, 100000004]
+        env = AgentEnv(level)
+        alone = [play(env, seed) for seed in seeds]
+        self.assertIsNone(prepared(level, seeds[0]))
+        prepare(level, seeds)
+        self.assertEqual(prepared(level, seeds[1]), compile_levels([map_for(level, seeds[1], True).to_des()])[0])
+        for seed, game in zip(seeds, alone):
+            np.testing.assert_array_equal(play(env, seed), game)
+        env.close()
 
     def test_archive_header(self):
         data = archive(b'x' * 1206)

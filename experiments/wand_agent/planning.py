@@ -30,8 +30,8 @@ import torch
 
 from .features import PublicMemory, layout
 from .native import text
-from .screen_model import (FIRE, FLOOR, MOVES, NO_PROMPT, NO_WAY, PICKUP, UNKNOWN, ZAP, H, W, Dream, Root, Scenes, ScreenModel,
-                           Tracker, Ways, approach, in_sight, monsters_in_view)
+from .screen_model import (FIRE, FLOOR, MOVES, NO_PROMPT, NO_WAY, PICKUP, ZAP, H, W, Dream, Root, Scenes, ScreenModel,
+                           Tracker, Ways, approach, edge_of_known, in_sight, monsters_in_view)
 
 FAR = 9999
 AGENT, WALK, STEP, SHOT = range(4)
@@ -263,7 +263,7 @@ class PlanningAgent:
     gives it the screen); play() plays many games side by side, which is much faster: their imagined games
     share one batch."""
 
-    def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, gamma=0.99,
+    def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, explore=1, gamma=0.99,
                  parallel=2, width=8, seed=0):
         if policy.meta['n_actions'] != 11:
             raise ValueError('Planning needs an agent with the 11 native inputs')
@@ -271,6 +271,7 @@ class PlanningAgent:
         self.pace = source.pace.numpy() if isinstance(source, ScreenModel) else None
         self.copies, self.horizon, self.every = copies, horizon, every
         self.squares, self.margin, self.doubt, self.gamma, self.parallel, self.width = squares, margin, doubt, gamma, parallel, width
+        self.explore = explore   # 1: imagined games stop where something new would come into view (see Dream)
         self.macro = False
         self.on_item, self.text = layout(policy.meta['obs_dim'])
         self.rng = np.random.default_rng(seed)
@@ -384,13 +385,8 @@ class PlanningAgent:
         objects = [(int(a), int(b)) for a, b, on in zip(s.ox[0], s.oy[0], s.present[0]) if on][:4]
         exits = [(int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on]
         targets = [t for t in objects if reach[t[1], t[0]] < FAR] + [t for t in exits if 0 < reach[t[1], t[0]] < FAR]
-        # The edge of what has been seen: floor next to unknown squares, a few places far from each other.
-        dark = np.zeros((H + 2, W + 2), bool)
-        dark[1:-1, 1:-1] = terrain == UNKNOWN
-        edge = np.zeros((H, W), bool)
-        for dx, dy in MOVES:
-            edge |= dark[1 + dy:H + 1 + dy, 1 + dx:W + 1 + dx]
-        ys, xs = np.nonzero(edge & (terrain == FLOOR) & (reach < FAR) & (reach > 0))
+        # The edge of what has been seen, a few places far from each other.
+        ys, xs = np.nonzero(edge_of_known(terrain, p.env.memory.visits) & (reach < FAR) & (reach > 0))
         far_apart = []
         for i in np.argsort(reach[ys, xs], kind='stable'):
             c = int(xs[i]), int(ys[i])
@@ -433,6 +429,7 @@ class PlanningAgent:
             scores = self._real(players, plans, rows, start)
         else:
             game = Dream(self.source, self.policy, [p.root for p in players], start, self.rng, dice)
+            game.explore = bool(self.explore)
             scores = imagine(game, plans, rows, self.horizon, self.gamma, self.rng)
         self.totals['imagined'] += len(rows)
         best = []
@@ -481,7 +478,7 @@ class PlanningAgent:
 def parse(spec):
     """'plan:agent=...,model=...,copies=4' -> settings; model: a file, 'real', 'rule' or 'none'."""
     settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(',') if item)
-    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, parallel=int, width=int, seed=int)
+    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, explore=int, parallel=int, width=int, seed=int)
     unknown = set(settings) - set(kinds)
     if unknown or 'agent' not in settings:
         raise ValueError(f'Planning needs agent=...; unknown settings: {sorted(unknown)}')
