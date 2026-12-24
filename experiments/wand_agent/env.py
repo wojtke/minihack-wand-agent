@@ -215,15 +215,15 @@ class AgentEnv:
 
 
 def has_wand(raw):
-    return any(b'wand' in bytes(row) for row in raw['inv_strs'])
+    return b'wand' in raw['inv_strs'].tobytes()
 
 
 def inventory_count(raw):
     """Number of items in the inventory: the leading count of a stack ('15 uncursed flint stones'), else 1."""
     total = 0
-    for row, letter in zip(raw['inv_strs'], raw['inv_letters']):
+    for i, letter in enumerate(raw['inv_letters'].tolist()):
         if letter:
-            words = bytes(row).split(b'\0', 1)[0].split(maxsplit=1)
+            words = raw['inv_strs'][i].tobytes().split(b'\0', 1)[0].split(maxsplit=1)
             total += int(words[0]) if words and words[0].isdigit() else 1
     return total
 

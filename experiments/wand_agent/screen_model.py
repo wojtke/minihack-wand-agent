@@ -434,7 +434,7 @@ class Dream:
             death = np.where(zapped, 1 / (1 + np.exp(-run(self.model.bounce, bounce_inputs(s, action))[:, 0])), 0)
         # The player's step.
         step = MOVES[np.minimum(action, 7)] * moved[:, None]
-        s.x, s.y = s.x + step[:, 0], s.y + step[:, 1]
+        s.x, s.y = np.clip(s.x + step[:, 0], 0, W - 1), np.clip(s.y + step[:, 1], 0, H - 1)
         wand = np.zeros(self.n, bool)
         if picked.any():
             under = s.present & (s.ox == s.x[:, None]) & (s.oy == s.y[:, None]) & picked[:, None]
@@ -498,8 +498,6 @@ class Dream:
     def encode(self, action, previous_mode, code):
         """PublicMemory.encode for all games at once (tests/test_screen_model.py compares them on real games)."""
         s, n = self.s, self.n
-        inside = (s.x >= 0) & (s.x < W) & (s.y >= 0) & (s.y < H)
-        s.x, s.y = np.where(inside, s.x, np.clip(s.x, 0, W - 1)), np.where(inside, s.y, np.clip(s.y, 0, H - 1))
         self.visits[self.rows, s.y, s.x] += 1
         qx, qy = s.x[:, None] + WINDOW[:, 0], s.y[:, None] + WINDOW[:, 1]
         ground = s.ground(qx, qy)

@@ -152,6 +152,28 @@ class LearningTests(unittest.TestCase):
             self.assertTrue((on[dream.weight > 0.5] == FLOOR).all())
 
 
+class EdgeTests(unittest.TestCase):
+    def test_a_wrong_model_cannot_leave_the_map(self):
+        """A model that lets every step succeed must not crash the search at the edge of the screen (Peek4, 24.12)."""
+        model, net = ScreenModel(), policy()
+        for layer in model.player:
+            if hasattr(layer, 'weight'):
+                torch.nn.init.zeros_(layer.weight), torch.nn.init.zeros_(layer.bias)
+        with torch.no_grad():
+            model.player[-1].bias[:4] = torch.tensor([30., 30., -30., -30.])   # moves, takes time, picks nothing up, never wins
+        env = AgentEnv(hall(), text=True)
+        obs, tracker = env.reset(5), Tracker()
+        logits, values, state = net.step(torch.from_numpy(obs)[None], net.initial_state(1))
+        root = Root(Scenes.of_screen(env.raw, env.memory, tracker), env.raw, env.memory, 0, state,
+                    logits[0].detach().numpy(), values[0, 0].item())
+        env.close()
+        dream = Dream(model, net, [root], np.zeros(8, int), np.random.default_rng(0))
+        for _ in range(90):
+            dream.step(np.arange(8))   # one row in each direction, far beyond every edge
+        self.assertTrue(((dream.s.x >= 0) & (dream.s.x < 79) & (dream.s.y >= 0) & (dream.s.y < 21)).all())
+        self.assertEqual((dream.s.y[0], dream.s.y[2]), (0, 20))   # up and down did reach the edges
+
+
 class PlanTests(unittest.TestCase):
     def test_steps_to_goes_around_walls(self):
         terrain = np.full((21, 79), WALL)

@@ -28,6 +28,7 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
+from . import fast_lstm
 from .features import TEXT_DIM
 from .rnd import RND
 from .native import ALL_LEVELS as LEVELS  # the original four and the generated map levels
@@ -111,18 +112,10 @@ class ActorCritic(nn.Module):
         else:
             actor_features, critic_features = self.actor_body(flat), self.critic_body(flat)
         if self.recurrent:
-            if first is None:
-                first = torch.zeros(steps, n, dtype=torch.bool)
-            h, c = state
-            inputs = actor_features.reshape(steps, n, -1)
-            outputs = []
-            for t in range(steps):
-                # Zero the memory of games whose observation t starts a new game.
-                keep = (~first[t]).float().view(1, n, 1)
-                out, (h, c) = self.lstm(inputs[t:t + 1], (h * keep, c * keep))
-                outputs.append(out)
-            actor_features = critic_features = torch.cat(outputs).reshape(steps * n, -1)
-            state = (h, c)
+            # first clears the memory of games whose observation t starts a new game.
+            h, c = fast_lstm.run(self.lstm, actor_features.reshape(steps, n, -1), state, first)
+            actor_features = critic_features = h.reshape(steps * n, -1)
+            state = (h[-1:], c[-1:])
         return (self.actor(actor_features).reshape(steps, n, -1),
                 self.critic(critic_features).reshape(steps, n, -1), state)
 
@@ -432,7 +425,8 @@ def env_options(c):
 
 def make_envs(c):
     if c['env'] == 'wod':
-        return VectorEnv(c['games'], seed=c.get('env_seed', c['seed']), workers=c['env_workers'], **env_options(c))
+        return VectorEnv(c['games'], seed=c.get('env_seed', c['seed']), workers=c['env_workers'],
+                         processes=c['env_workers'] != 0, **env_options(c))
     if c['env'] == 'memory':
         return MemoryCue(c['num_envs'], seed=c['seed'], delay=c['delay'])
     return GymVector(c['env'], c['num_envs'], seed=c['seed'])
@@ -554,7 +548,8 @@ def main():
                    help='Flip generated training maps at random (default on); evaluation always flips them')
     p.add_argument('--map-pool', help='Folder of maps compiled ahead of time (map_pool.py); default: compile every map on the spot')
     p.add_argument('--map-count', type=int, help='Train on only the first N maps of each level in the pool')
-    p.add_argument('--env-workers', type=int, help='Processes that step the games (default: one per game, at most 8)')
+    p.add_argument('--env-workers', type=int, help='Processes that step the games (default: one per game, at most 8; 0: all games in the training '
+                                                    'process, which costs the least processor time per step)')
     p.add_argument('--adaptive-levels', action=argparse.BooleanOptionalAction,
                    help='Choose the level of each next game by recent win rate (levels of --games/--levels only)')
     p.add_argument('--min-level-share', type=float,
