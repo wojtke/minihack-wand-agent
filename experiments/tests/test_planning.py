@@ -471,6 +471,14 @@ class PlanTests(unittest.TestCase):
         expected = [sum(0.9 ** k for k in range(n)) + 0.9 ** n * last for n, last in ((2, 10), (5, 10), (3, 0), (5, 10))]
         np.testing.assert_allclose(scores, expected)
 
+    def test_the_critic_may_judge_from_the_moment_of_the_discovery(self):
+        class Finder(Counter):
+            """Row 1 finds the hidden thing in step 2."""
+            fetching = property(lambda self: (self.rows == 1) & (self.t >= 2))
+        for fetch, steps in ((True, 5), (False, 2)):
+            scores = imagine(Finder(2), [Plan(AGENT)], np.zeros(2, int), 5, 0.9, np.random.default_rng(0), fetch)
+            np.testing.assert_allclose(scores, [sum(0.9 ** k for k in range(n)) + 0.9 ** n * 10 for n in (5, steps)])
+
     def test_steps_to_goes_around_walls(self):
         terrain = np.full((21, 79), WALL)
         terrain[2:9, 2:9] = FLOOR

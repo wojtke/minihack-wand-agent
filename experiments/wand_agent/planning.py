@@ -97,9 +97,11 @@ def choose(logits, visits, rng):
     return best
 
 
-def imagine(game, plans, rows, horizon, gamma, rng):
+def imagine(game, plans, rows, horizon, gamma, rng, fetch=True):
     """Play every row of `game` by its plan and then as the agent; returns the score of every row.
-    horizon: steps to look ahead, one number or one per row."""
+    horizon: steps to look ahead, one number or one per row.
+    fetch: what follows when the hidden wand or stairs come into view. True: the player walks there and takes it;
+    False: the game ends there and the agent's critic, which knows what usually follows, judges the rest."""
     execution, horizon = Execution(plans, rows), np.broadcast_to(horizon, len(rows))
     score, total, discount, going = np.zeros(len(rows)), np.zeros(len(rows)), 1.0, np.arange(len(rows))
     for t in range(1, int(horizon.max()) + 1):
@@ -111,6 +113,8 @@ def imagine(game, plans, rows, horizon, gamma, rng):
         total += discount * game.step(execution.actions(game.s, own))
         discount *= gamma
         last = horizon[going] == t   # looked far enough: the rest is the agent's own estimate
+        if not fetch:
+            last |= game.fetching
         if last.any() or game.over.sum() >= max(1, len(going) // 4):   # drop finished games now and then
             done = last | game.over
             score[going[done]] = (total + discount * game.weight * np.where(game.over, 0, game.values))[done]
@@ -266,7 +270,7 @@ class PlanningAgent:
     share one batch."""
 
     def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, search=12, gamma=0.99,
-                 parallel=2, width=8, safe=0, rewards=REWARDS, seed=0):
+                 fetch=1, parallel=2, width=8, safe=0, rewards=REWARDS, seed=0):
         if policy.meta['n_actions'] != 11:
             raise ValueError('Planning needs an agent with the 11 native inputs')
         self.policy, self.source = policy, source   # source: a ScreenModel, 'real', 'rule' or 'none'
@@ -274,6 +278,7 @@ class PlanningAgent:
         self.copies, self.horizon, self.every = copies, horizon, every
         self.squares, self.margin, self.doubt, self.gamma, self.parallel, self.width = squares, margin, doubt, gamma, parallel, width
         self.search = search   # copies per plan while the wand has not been found, each with its own guess of the place; 0: no guesses
+        self.fetch = bool(fetch) # see imagine()
         self.rewards = rewards # of the agent's training, for copies of the real game
         self.safe = safe       # 1: on a map that the planner cannot handle, play on as the agent and count it (totals['failed'])
         self.macro = False
@@ -477,7 +482,7 @@ class PlanningAgent:
             scores = self._real(players, plans, rows, start)
         else:
             game = Dream(self.source, self.policy, [p.root for p in players], start, self.rng, dice)
-            scores = imagine(game, plans, rows, np.array(horizon), self.gamma, self.rng)
+            scores = imagine(game, plans, rows, np.array(horizon), self.gamma, self.rng, self.fetch)
         self.totals['imagined'] += len(rows)
         best = []
         for p, (first, count, row, copies) in zip(players, slices):
@@ -527,7 +532,7 @@ class PlanningAgent:
 def parse(spec):
     """'plan:agent=...,model=...,copies=4' -> settings; model: a file, 'real', 'rule' or 'none'."""
     settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(',') if item)
-    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, search=int, parallel=int, width=int, safe=int, seed=int)
+    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, search=int, fetch=int, parallel=int, width=int, safe=int, seed=int)
     unknown = set(settings) - set(kinds)
     if unknown or 'agent' not in settings:
         raise ValueError(f'Planning needs agent=...; unknown settings: {sorted(unknown)}')
