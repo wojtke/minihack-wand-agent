@@ -201,6 +201,7 @@ class Player:
         self.hidden = []
         self.looked = np.zeros((H, W), bool)   # squares that have been in plain sight, see Places
         self.age = 0   # moves since the last decision
+        self.own = self.logits = self.planned = None   # at the last move: the agent's own input and network output; was a plan followed?
 
     def look(self, pace=None, rng=None):
         """Read the screen. With pace (ScreenModel.pace) also follow the monsters that are out of sight."""
@@ -245,6 +246,11 @@ class Player:
         """A monster in view, or one out of sight that may be here soon."""
         s = self.scene
         return bool(s.alive.any()) or any(h.distance(int(s.x[0]), int(s.y[0])) <= 10 for h in self.hidden)
+
+    def overruled(self):
+        """Something else was played than the planner said (apprentice.py). A walk goes on from here; the rest is decided anew."""
+        if self.execution is not None and self.execution.kind[0] != WALK:
+            self.execution, self.goal, self.age = None, None, 10 ** 6
 
     def walking(self):
         return self.execution is not None and bool(self.execution.busy[0]) and self.execution.kind[0] == WALK
@@ -344,9 +350,10 @@ class PlanningAgent:
                 self.totals['changed'] += plan.kind != AGENT
             self.totals['seconds'] += time.perf_counter() - start
         actions = []
-        for p, action in zip(players, own):
+        for i, (p, action) in enumerate(zip(players, own)):
             p.age += 1
-            actions.append(int(p.execution.actions(p.scene, action)[0]) if p.execution else int(action[0]))
+            p.own, p.logits, p.planned = int(action[0]), logits[i], p.execution is not None and bool(p.execution.busy[0])
+            actions.append(int(p.execution.actions(p.scene, action)[0]) if p.execution else p.own)
         return actions
 
     def _prepare(self, p, logits, value):
