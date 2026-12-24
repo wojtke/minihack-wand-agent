@@ -201,7 +201,8 @@ class Player:
         self.hidden = []
         self.looked = np.zeros((H, W), bool)   # squares that have been in plain sight, see Places
         self.age = 0   # moves since the last decision
-        self.own = self.logits = self.planned = None   # at the last move: the agent's own input and network output; was a plan followed?
+        # At the last move: the agent's own input, the output of its network, and was a plan followed?
+        self.own = self.logits = self.value = self.planned = None
 
     def look(self, pace=None, rng=None):
         """Read the screen. With pace (ScreenModel.pace) also follow the monsters that are out of sight."""
@@ -335,7 +336,7 @@ class PlanningAgent:
             own.append(choose(logits[i:i + 1], p.env.memory.visits[p.scene.y, p.scene.x], self.rng))
             if self.source != 'none' and self._time_to_think(p):
                 start = time.perf_counter()
-                if self._try(self._prepare, p, logits[i], values[i]):
+                if self._try(self.prepare, p, logits[i], values[i]):
                     thinking.append(p)
                 self.totals['seconds'] += time.perf_counter() - start
         self.totals['moves'] += len(players)
@@ -352,11 +353,12 @@ class PlanningAgent:
         actions = []
         for i, (p, action) in enumerate(zip(players, own)):
             p.age += 1
-            p.own, p.logits, p.planned = int(action[0]), logits[i], p.execution is not None and bool(p.execution.busy[0])
+            p.own, p.logits, p.value = int(action[0]), logits[i], values[i]
+            p.planned = p.execution is not None and bool(p.execution.busy[0])
             actions.append(int(p.execution.actions(p.scene, action)[0]) if p.execution else p.own)
         return actions
 
-    def _prepare(self, p, logits, value):
+    def prepare(self, p, logits, value):
         """Everything known now, from which the imagined games start."""
         p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits, value, p.hidden, self.guesses(p),
                       p.env.killed)
