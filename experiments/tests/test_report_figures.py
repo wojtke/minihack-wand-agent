@@ -44,7 +44,13 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
                     level = str(rng.choice(figures.LEVELS[:14]))
                     file.write(json.dumps(dict(global_step=step, level=level, success=bool(rng.random() < step / 6e6))) + '\n')
                 file.write('{"global_step": 50')   # a run in progress
-        (runs / 'judge').mkdir(exist_ok=True)
+        for name in 'judge', 'physics', 'truth':
+            (runs / name).mkdir(exist_ok=True)
+        ray = {k: dict(cases=50, real=float(rng.uniform(0.3, 0.9)), model=0.6, rule=0.6) for k in range(1, 14)}
+        (runs / 'physics' / f'all-s{s}.json').write_text(json.dumps(dict(ray=ray, pace={k: dict(cases=900, real=r, model=r, rule=r) for k, r in enumerate((0, .75, .25))})))
+        thoughts = [(t, where, float(rng.normal()), float(rng.normal()), 0.5) for t, where in enumerate(('no wand, no monster', 'wand, monster in view'))]
+        (runs / 'truth' / f'easypro-s{s}.json').write_text(json.dumps(dict(levels={
+            level: dict(games=[dict(thoughts=thoughts), dict(thoughts=thoughts[:1])]) for level in figures.LEVELS})))
         (runs / 'judge' / f'all-s{s}.json').write_text(json.dumps(dict(summary=dict(all={
             name: dict(correlation=c + 0.01 * s) for name, c in
             {'policy': 0.2, 'real': 0.8, f'screen model all-s{s}': 0.6, f'latent all-s{s}, 1 step': 0.1, f'search all-s{s}, 16': -0.05}.items()}))))

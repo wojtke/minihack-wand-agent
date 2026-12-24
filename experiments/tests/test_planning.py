@@ -130,6 +130,25 @@ class LearningTests(unittest.TestCase):
         self.assertGreater(report['monster_right_square'], 0.6)
         self.assertLess(report['reward_error'], 0.01)
 
+    def test_learned_rules_are_compared_with_the_game(self):
+        """tools/check_physics.py finds distances and squares in the inputs of the networks."""
+        from tools import check_physics
+        self.assertEqual([round(check_physics.ray_rule(d), 3) for d in (1, 7, 8, 13, 14)], [0.975, 0.975, 0.836, 0.139, 0])
+        env = AgentEnv(hall(monster=(9, 2), wand=(2, 2), asleep=True), text=True, **REWARDS)
+        env.reset(3)
+        record = GameRecord(env)
+        for key in 'l,zfl':                                       # a zap from 7 squares, which always arrives
+            action = 'kljhunby,zf'.index(key)
+            _, reward, done, info = env.step(action)
+            record.add(env, action, reward, done, info)
+        env.close()
+        found = check_physics.rules(self.model, merge([record.lessons(), self.lessons]))
+        self.assertEqual((found['ray'][7]['cases'], found['ray'][7]['real'], found['ray'][7]['rule']), (1, float(record.steps[-1]['kill']), 0.975))
+        self.assertAlmostEqual(sum(r['real'] for r in found['pace'].values()), 1, 3)
+        self.assertAlmostEqual(sum(r['model'] for r in found['pace'].values()), 1, 3)
+        self.assertGreater(found['death'][1]['real'], 0.5)       # next to a minotaur nobody lives long
+        self.assertLess(found['death'][0]['real'], 0.05)
+
     def test_file_round_trip(self):
         with tempfile.TemporaryDirectory() as folder:
             self.model.save(Path(folder, 'x.npz'))

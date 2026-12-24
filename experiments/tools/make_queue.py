@@ -81,6 +81,15 @@ class Queue:
         self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'),
                                model=self.player(agent, self.model_file(run))), [f'model-{run}'])
 
+    def check(self, run):
+        """Which rules of the game has the model learned, and do its forecasts come true?"""
+        agent, model = self.agent(run), self.model_file(run)
+        physics, truth = (self.runs / folder / f'{run}.json' for folder in ('physics', 'truth'))
+        self.add(f'check-{run}', [
+            f'{PYTHON} tools/check_physics.py --agent {agent} --model {model} --steps 200000 --out {physics}',
+            f'{PYTHON} tools/check_imagination.py --model "{self.player(agent, model)}" --levels {LEVELS} --games 50 --out {truth}'],
+            [physics, truth], after=[f'model-{run}'])
+
     def real(self, run, games=50):
         """Copies of the real game instead of the model: the ceiling. Slow, so fewer games."""
         self.compare(run, dict(real=self.player(self.agent(run), 'real')), [run], games=games, folder='real', cpu=20)
@@ -157,6 +166,8 @@ def main():
         for kind, seed in runs:
             queue.model(f'{kind}-s{seed}')
             queue.plan(f'{kind}-s{seed}')
+            if kind in ('all', 'easypro'):
+                queue.check(f'{kind}-s{seed}')
         if runs is first:
             for run in best:
                 queue.apprentice(run)

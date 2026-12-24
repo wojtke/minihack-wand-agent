@@ -45,6 +45,11 @@ POLISH = {
     'correlation with the true worth of the 11 inputs': 'korelacja z prawdziwą wartością 11 wejść',
     'won: minotaur killed': 'wygrana: minotaur zabity', 'won without a kill': 'wygrana bez zabicia',
     'killed by the minotaur': 'zabity przez minotaura', 'killed by the own ray': 'zabity własnym promieniem', 'out of moves': 'limit kroków',
+    'rule in the source of the game': 'reguła w kodzie gry', 'real games': 'prawdziwe gry', 'learned model': 'wyuczony model',
+    'squares to the minotaur': 'pola do minotaura', 'a zap in its direction kills it': 'zap w jego stronę go zabija',
+    'squares per turn': 'pola na turę', 'moves of the awake minotaur': 'ruch obudzonego minotaura',
+    'critic of the agent': 'krytyk agenta', 'imagined games in the learned model': 'wyobrażone gry w wyuczonym modelu',
+    'error of the forecast with a minotaur near (rewards still to come)': 'błąd prognozy, gdy minotaur jest blisko (suma przyszłych nagród)',
     'moves to win': 'kroki do\nwygranej', 'player': 'gracz', 'wand': 'różdżka', 'minotaur': 'minotaur', 'stairs': 'schody', 'wall': 'ściana', 'water': 'woda'}
 
 
@@ -352,6 +357,65 @@ def judge_label(name):
     return say({'policy': "the agent's own network", 'real': 'copies of the real game', 'screen': 'learned screen model'}[kind])
 
 
+def rules(plt, runs):
+    """What the model has learned about the ray and the minotaur, next to real games and the source of NetHack (tools/check_physics.py)."""
+    files = sorted((runs / 'physics').glob('*.json'))
+    if not files:
+        return None
+    data = [json.loads(f.read_text()) for f in files]
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.3), sharey=True, gridspec_kw=dict(width_ratios=(13, 4), wspace=0.1))
+    for axis, name, title, label in ((axes[0], 'ray', 'a zap in its direction kills it', 'squares to the minotaur'),
+                                     (axes[1], 'pace', 'moves of the awake minotaur', 'squares per turn')):
+        xs = sorted({int(k) for d in data for k in d[name]})
+        rows = {x: [d[name][str(x)] for d in data if str(x) in d[name]] for x in xs}
+        cases = {x: np.array([r['cases'] for r in rows[x]], float) for x in xs}
+        mean = lambda key: [100 * np.average([r[key] for r in rows[x]], weights=cases[x]) for x in xs]
+        real, error = np.array(mean('real')), [100 * 1.96 * np.sqrt(max(p * (1 - p), 0.01) / cases[x].sum()) for x, p in zip(xs, np.array(mean('real')) / 100)]
+        axis.plot(xs, mean('rule'), '_', color=BASE, markersize=17, markeredgewidth=5, label=say('rule in the source of the game'))
+        axis.errorbar(xs, real, error, fmt='o', color=INK, markersize=4, linewidth=1, label=say('real games'))
+        axis.plot(xs, mean('model'), 'o', color=ORANGE, markersize=6, markerfacecolor='none', markeredgewidth=1.6, label=say('learned model'))
+        axis.set_title(say(title))
+        axis.set_xlabel(say(label))
+        axis.set_xticks(xs)
+        axis.set_xlim(min(xs) - 0.7, max(xs) + 0.7)
+        axis.grid(axis='x', visible=False)
+        percent(axis)
+    handles, labels = axes[0].get_legend_handles_labels()
+    figure.legend(handles, labels, loc='lower center', bbox_to_anchor=(0.5, 0.98), ncols=3, handlelength=1.2)
+    return figure
+
+
+def forecast(plt, runs, kind='easypro'):
+    """Who knows better how the game will go on: the agent's critic or the imagined games (tools/check_imagination.py)?"""
+    files = sorted((runs / 'truth').glob(f'{kind}-s*.json'))
+    if not files:
+        return None
+    error = defaultdict(list)   # level -> per training seed: error of the imagination, of the critic
+    for path in files:
+        for level, row in json.loads(path.read_text())['levels'].items():
+            games = [np.array([t[2:] for t in g['thoughts'] if 'no monster' not in t[1]]) for g in row['games']]
+            squares = [((g[:, :2] - g[:, 2:]) ** 2).mean(0) for g in games if len(g)]   # every game counts the same
+            if squares:
+                error[level].append(np.sqrt(np.mean(squares, 0)))
+    levels = [level for level in LEVELS if level in error]
+    figure, axis = plt.subplots(figsize=(6.6, 0.27 * len(levels) + 0.9))
+    where = {level: -i - 0.6 * sum(level not in GROUPS[g] and i > max(map(levels.index, set(GROUPS[g]) & set(levels)), default=99) for g in GROUPS)
+             for i, level in enumerate(levels)}
+    for k, label, color in ((1, 'critic of the agent', BLUE), (0, 'imagined games in the learned model', ORANGE)):
+        rows = [(where[level], [e[k] for e in error[level]]) for level in levels]
+        axis.hlines([y for y, _ in rows], [min(r) for _, r in rows], [max(r) for _, r in rows], color=color, linewidth=1.2, alpha=0.5)
+        axis.plot([np.mean(r) for _, r in rows], [y for y, _ in rows], 'o', color=color, label=say(label), markersize=7, markeredgecolor='white', markeredgewidth=0.8)
+    axis.set_yticks(list(where.values()), list(where))
+    axis.tick_params(axis='y', labelcolor=INK)
+    axis.grid(axis='y', visible=False)
+    axis.set_xlim(left=0)
+    if LANGUAGE == 'pl':
+        axis.xaxis.set_major_formatter(lambda x, _: f'{x:.2f}'.replace('.', ','))
+    axis.set_xlabel(say('error of the forecast with a minotaur near (rewards still to come)'))
+    axis.legend(loc='lower center', bbox_to_anchor=(0.45, 1.0), ncols=2)
+    return figure
+
+
 def kinds(plt, runs, seed=400_000_000):
     """One map of every new kind, drawn from the generator (no results needed)."""
     from matplotlib.colors import ListedColormap
@@ -386,7 +450,7 @@ def kinds(plt, runs, seed=400_000_000):
 SIGNS = (('player', BLUE, 'o', 6.5), ('wand', ORANGE, '*', 10), ('minotaur', INK, '^', 7), ('stairs', AQUA, 's', 6))
 
 FIGURES = dict(kinds=kinds, learning=learning, planning=planning, endings=endings, more=more, imagination=imagination, lessons=lessons,
-               race=race, maps=maps, judges=judges)
+               race=race, maps=maps, judges=judges, rules=rules, forecast=forecast)
 
 
 def main():
