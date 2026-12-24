@@ -254,7 +254,7 @@ class PlanningAgent:
     share one batch."""
 
     def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, search=12, gamma=0.99,
-                 parallel=2, width=8, seed=0):
+                 parallel=2, width=8, safe=0, seed=0):
         if policy.meta['n_actions'] != 11:
             raise ValueError('Planning needs an agent with the 11 native inputs')
         self.policy, self.source = policy, source   # source: a ScreenModel, 'real', 'rule' or 'none'
@@ -262,10 +262,11 @@ class PlanningAgent:
         self.copies, self.horizon, self.every = copies, horizon, every
         self.squares, self.margin, self.doubt, self.gamma, self.parallel, self.width = squares, margin, doubt, gamma, parallel, width
         self.search = search   # copies per plan while the wand has not been found, each with its own guess of the place; 0: no guesses
+        self.safe = safe       # 1: on a map that the planner cannot handle, play on as the agent and count it (totals['failed'])
         self.macro = False
         self.on_item, self.text = layout(policy.meta['obs_dim'])
         self.rng = np.random.default_rng(seed)
-        self.totals = dict(moves=0, decisions=0, changed=0, imagined=0, seconds=0.0)
+        self.totals = dict(moves=0, decisions=0, changed=0, failed=0, imagined=0, seconds=0.0)
 
     # --- one game ---
 
@@ -321,12 +322,17 @@ class PlanningAgent:
             p.look(self.pace, self.rng)
             own.append(choose(logits[i:i + 1], p.env.memory.visits[p.scene.y, p.scene.x], self.rng))
             if self.source != 'none' and self._time_to_think(p):
-                p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits[i], values[i], p.hidden, self.guesses(p))
-                thinking.append(p)
+                start = time.perf_counter()
+                if self._try(self._prepare, p, logits[i], values[i]):
+                    thinking.append(p)
+                self.totals['seconds'] += time.perf_counter() - start
         self.totals['moves'] += len(players)
         if thinking:
             start = time.perf_counter()
-            for p, plan in zip(thinking, self.think(thinking)):
+            best = self._try(self.think, thinking)
+            if not best:   # find out which game it was; it goes on as the agent
+                best = [(self._try(self.think, [p]) or [Plan(AGENT)])[0] for p in thinking]
+            for p, plan in zip(thinking, best):
                 p.execution, p.goal, p.age = Execution([plan], np.zeros(1, int)), plan.target, 0
                 self.totals['decisions'] += 1
                 self.totals['changed'] += plan.kind != AGENT
@@ -336,6 +342,20 @@ class PlanningAgent:
             p.age += 1
             actions.append(int(p.execution.actions(p.scene, action)[0]) if p.execution else int(action[0]))
         return actions
+
+    def _prepare(self, p, logits, value):
+        """Everything known now, from which the imagined games start."""
+        p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits, value, p.hidden, self.guesses(p))
+        return p.root
+
+    def _try(self, job, *args):
+        """The result of job(*args); with safe=1 an error is counted and the result is None."""
+        try:
+            return job(*args)
+        except Exception:
+            if not self.safe:
+                raise
+            self.totals['failed'] += 1
 
     def _time_to_think(self, p):
         """With a monster in view or close before every move; otherwise when something new is on screen, the plan
@@ -424,7 +444,8 @@ class PlanningAgent:
             mine = self.plans(p)
             ahead = self.horizon
             if p.root.guesses is not None:   # look far enough to reach the edge of what is known
-                copies, far = self.search, max(plan.field[p.scene.y[0], p.scene.x[0]] for plan in mine if plan.kind == WALK)
+                copies = self.search
+                far = max((plan.field[p.scene.y[0], p.scene.x[0]] for plan in mine if plan.kind == WALK), default=0)
                 ahead = min(max(ahead, int(far) + 15), 100)
             else:
                 copies = self.copies if p.threat() else max(1, self.copies // 2)   # little is random without a monster
@@ -490,7 +511,7 @@ class PlanningAgent:
 def parse(spec):
     """'plan:agent=...,model=...,copies=4' -> settings; model: a file, 'real', 'rule' or 'none'."""
     settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(',') if item)
-    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, search=int, parallel=int, width=int, seed=int)
+    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, search=int, parallel=int, width=int, safe=int, seed=int)
     unknown = set(settings) - set(kinds)
     if unknown or 'agent' not in settings:
         raise ValueError(f'Planning needs agent=...; unknown settings: {sorted(unknown)}')

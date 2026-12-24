@@ -537,6 +537,29 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([r['seed'] for r in a], [r['seed'] for r in b])
         self.assertEqual(len(b), 6)
 
+    def test_a_game_that_the_planner_cannot_handle_goes_on_as_the_agent(self):
+        class Odd(PlanningAgent):
+            def plans(self, p):
+                if p.env is self.odd:
+                    raise IndexError('a map from another world')
+                return super().plans(p)
+        level = hall(monster=(5, 2), wand=(3, 2))
+        for safe in (0, 1):
+            agent = Odd(policy(), ScreenModel(), horizon=5, safe=safe)
+            envs = [AgentEnv(level, text=True) for _ in range(2)]
+            players, observations = [], [env.reset(7) for env in envs]
+            agent.odd = envs[1]
+            players = [Player(env, agent.policy.initial_state(1)) for env in envs]
+            if safe:
+                self.assertEqual(len(agent.moves(players, observations)), 2)
+                self.assertEqual(agent.totals['failed'], 2)      # both together, then the odd one
+                self.assertEqual(players[1].execution.kind[0], AGENT)
+                self.assertGreater(len(players[0].scores), 1)
+            else:
+                self.assertRaises(IndexError, agent.moves, players, observations)
+            for env in envs:
+                env.close()
+
     def test_settings_are_checked(self):
         self.assertEqual(parse('plan:agent=a.npz,model=real,copies=8'), dict(agent='a.npz', model='real', copies=8))
         with self.assertRaises(ValueError):
