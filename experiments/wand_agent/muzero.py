@@ -116,7 +116,12 @@ def load(path):
 # --- the same network in numpy: many tiny calls are faster there --------------------------
 
 def _sigmoid(x):
-    return 1 / (1 + np.exp(-x))
+    return 0.5 + 0.5 * np.tanh(0.5 * x)
+
+
+def _layer(x, weight, bias):
+    """x @ weight + bias. The product is left to torch: on a Mac it uses Apple's matrix unit, which numpy does not."""
+    return torch.addmm(bias, torch.from_numpy(x), weight).numpy()
 
 
 class Fast:
@@ -127,35 +132,35 @@ class Fast:
         self.refresh()
 
     def refresh(self):
-        w = {k: v.detach().numpy() for k, v in self.net.state_dict().items()}
-        pair = lambda name: (w[name + '.weight'].T.copy(), w[name + '.bias'].copy())
+        w = {k: v.detach() for k, v in self.net.state_dict().items()}
+        pair = lambda name: (w[name + '.weight'].t().clone(), w[name + '.bias'].clone())
         relu = self.net.agent.meta['activation'] == 'relu'
         self.act = (lambda x: np.maximum(x, 0)) if relu else np.tanh
         self.low, self.high = (0, None) if relu else (-1, 1)
         self.body = [pair(f'agent.body.{2 * i}') for i in range(len(self.net.agent.meta['hidden']))]
-        self.lstm = (np.concatenate([w['agent.lstm.weight_ih_l0'], w['agent.lstm.weight_hh_l0']], 1).T.copy(),
+        self.lstm = (torch.cat([w['agent.lstm.weight_ih_l0'], w['agent.lstm.weight_hh_l0']], 1).t().contiguous(),
                      w['agent.lstm.bias_ih_l0'] + w['agent.lstm.bias_hh_l0'])
         actor, critic = pair('agent.actor'), pair('agent.critic')
-        self.heads = np.concatenate([actor[0], critic[0][:, :1]], 1), np.concatenate([actor[1], critic[1][:1]])
+        self.heads = torch.cat([actor[0], critic[0][:, :1]], 1), torch.cat([actor[1], critic[1][:1]])
         self.trunk = [pair('trunk.0'), pair('trunk.2')]
         parts = [pair('next_features'), pair('reward'), pair('end')]
-        self.outs = np.concatenate([p[0] for p in parts], 1), np.concatenate([p[1] for p in parts])
+        self.outs = torch.cat([p[0] for p in parts], 1), torch.cat([p[1] for p in parts])
 
     def _remember(self, e, h, c):
         n = h.shape[1]
-        g = np.concatenate([e, h], 1) @ self.lstm[0] + self.lstm[1]
+        g = _layer(np.concatenate([e, h], 1), *self.lstm)
         c = _sigmoid(g[:, n:2 * n]) * c + _sigmoid(g[:, :n]) * np.tanh(g[:, 2 * n:3 * n])
         return _sigmoid(g[:, 3 * n:]) * np.tanh(c), c
 
     def _predict(self, h):
-        out = h @ self.heads[0] + self.heads[1]
+        out = _layer(h, *self.heads)
         return out[:, :-1], out[:, -1]
 
     def observe(self, obs, h, c):
         """Real screens [B, D] and memory -> (e, h, c), logits, value."""
         e = obs
         for weight, bias in self.body:
-            e = self.act(e @ weight + bias)
+            e = self.act(_layer(e, weight, bias))
         h, c = self._remember(e, h, c)
         return (e, h, c), *self._predict(h)
 
@@ -163,8 +168,8 @@ class Fast:
         """-> next (e, h, c), reward, chance that the game goes on, logits, value."""
         x = np.concatenate([e, h, c, np.eye(self.n_actions, dtype=np.float32)[action]], 1)
         for weight, bias in self.trunk:
-            x = np.maximum(x @ weight + bias, 0)
-        out = x @ self.outs[0] + self.outs[1]
+            x = np.maximum(_layer(x, weight, bias), 0)
+        out = _layer(x, *self.outs)
         e = np.clip(e + out[:, :-2], self.low, self.high)
         h, c = self._remember(e, h, c)
         return (e, h, c), out[:, -2], _sigmoid(-out[:, -1]), *self._predict(h)

@@ -189,13 +189,20 @@ class Scenes:
         maps = self.map.reshape(-1, *[1] * (x.ndim - 1))
         return np.where(inside, self.terrain[maps, np.minimum(np.maximum(y, 0), H - 1), np.minimum(np.maximum(x, 0), W - 1)], UNKNOWN)
 
-    def monster_at(self, x, y, which=None):
-        """[B, S] squares -> is a living monster (or one of `which` [B, monsters]) there."""
-        which = self.alive if which is None else which
-        return (which[:, None] & (self.mx[:, None] == x[:, :, None]) & (self.my[:, None] == y[:, :, None])).any(-1)
+    def monster_at(self, x, y):
+        """[B, S] squares -> is a living monster there."""
+        return (self.alive[:, None] & (self.mx[:, None] == x[:, :, None]) & (self.my[:, None] == y[:, :, None])).any(-1)
 
     def object_at(self, x, y):
         return (self.present[:, None] & (self.ox[:, None] == x[:, :, None]) & (self.oy[:, None] == y[:, :, None])).any(-1)
+
+    def in_window(self, x, y, there):
+        """[B, 81]: on which squares of WINDOW around the player are these things [B, things]?"""
+        dx, dy = x - self.x[:, None], y - self.y[:, None]
+        r, k = np.nonzero(there & (np.abs(dx) <= 4) & (np.abs(dy) <= 4))
+        out = np.zeros((len(self.x), len(WINDOW)), bool)
+        out[r, 9 * (dy[r, k] + 4) + dx[r, k] + 4] = True
+        return out
 
     def exit_at(self, x, y):
         return (self.exits[:, None] & (self.ex[:, None] == x[:, :, None]) & (self.ey[:, None] == y[:, :, None])).any(-1)
@@ -816,10 +823,10 @@ class Dream:
         self.visits[self.rows, s.y, s.x] += 1
         qx, qy = s.x[:, None] + WINDOW[:, 0], s.y[:, None] + WINDOW[:, 1]
         ground = s.ground(qx, qy)
-        monsters = s.monster_at(qx, qy, self.seen)
+        monsters = s.in_window(s.mx, s.my, self.seen)
         shown = monsters.copy()
         shown[:, len(WINDOW) // 2] = True                     # the player's own square
-        objects = s.object_at(qx, qy) & ~shown
+        objects = s.in_window(s.ox, s.oy, s.present) & ~shown
         shown |= objects
         ok = (qx >= 0) & (qx < W) & (qy >= 0) & (qy < H)
         visits = np.where(ok, self.visits[self.rows[:, None], np.clip(qy, 0, H - 1), np.clip(qx, 0, W - 1)], 0)
