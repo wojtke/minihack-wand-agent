@@ -23,8 +23,9 @@ from recent games. Imagined and real steps are compared for `unroll` steps ahead
 The games are split into two groups that take turns: one steps in other processes while the search
 works for the other. `copies` = parallel games per entry of `games`.
 
-With --init-from the first `model_steps` real steps only teach the model, from the games of the given
-agent; then everything learns. Simulations = 0 is the agent without search.
+With --init-from the model comes first: the given agent plays `model_steps` real steps, some of them random
+(the model must know what mistakes lead to), and the model alone learns from them in `model_updates` steps.
+Then everything learns. Simulations = 0 is the agent without search.
 """
 # // START GENAI — Claude, 24.12.2026
 import argparse
@@ -272,41 +273,100 @@ class MuZeroAgent:
 
 # --- learning -----------------------------------------------------------------------------
 
-def losses(net, batch, c, agent_learns=True):
-    """batch: dict of [T, N] tensors (obs, first, actions, rewards, ends, policy, returns) and state, the memory before it."""
-    with torch.set_grad_enabled(agent_learns):
-        e, h, m = net.observe(batch['obs'], batch['state'], batch['first'])
+def cross_entropy(target, logits):
+    return -(target * logits.log_softmax(-1)).sum(-1)
+
+
+def unroll(net, start, actions, rewards, ends, features, policy, returns):
+    """Imagine the next k steps of B real situations and compare each with what really followed.
+
+    start: (e, h, m) [B, ...]; actions, rewards, ends [k, B]; features [k, B, F], policy [k, B, A] and returns [k, B]
+    belong to the real screen after each step."""
+    (e, h, m), k = start, len(actions)
+    alive, sums = torch.ones(len(e)), defaultdict(float)
+    for d in range(k):
+        e, h, m, reward, end = net.imagine(e, h, m, actions[d])
+        sums['reward'] += (alive * (reward - rewards[d]) ** 2).mean()
+        sums['end'] += (alive * F.binary_cross_entropy_with_logits(end, ends[d].float(), reduction='none')).mean()
+        alive = alive * (1 - ends[d].float())
         logits, values = net.predict(h)
-    policy, returns = batch['policy'], batch['returns']
-    cross = lambda target, z: -(target * z.log_softmax(-1)).sum(-1)
-    out = dict(policy=cross(policy, logits).mean(), value=0.5 * ((values - returns) ** 2).mean())
+        sums['model_policy'] += (alive * cross_entropy(policy[d], logits)).mean()
+        sums['model_value'] += (alive * 0.5 * (values - returns[d]) ** 2).mean()
+        sums['features'] += (alive * F.smooth_l1_loss(e, features[d], reduction='none').mean(-1)).mean()
+        # Half the gradient per step back in time, as in MuZero: long unrolls do not outweigh short ones.
+        e, h, m = (0.5 * x + 0.5 * x.detach() for x in (e, h, m))
+    return {name: value / k for name, value in sums.items()}
+
+
+def losses(net, batch, c):
+    """batch: dict of [T, N] tensors (obs, first, actions, rewards, ends, policy, returns) and state, the memory before it."""
+    e, h, m = net.observe(batch['obs'], batch['state'], batch['first'])
+    logits, values = net.predict(h)
+    out = dict(policy=cross_entropy(batch['policy'], logits).mean(), value=0.5 * ((values - batch['returns']) ** 2).mean())
     # Unroll the model from a part of the real steps, all at once.
     steps, n = batch['actions'].shape
     k = c['unroll']
     starts = torch.from_numpy(np.sort(c['rng'].choice(steps - k, max(1, int((steps - k) * c['unroll_share'])), replace=False)))
     pick = lambda x, d: x[starts + d].reshape(len(starts) * n, *x.shape[2:])
-    e1, h1, m1 = pick(e, 0), pick(h, 0), pick(m, 0)
-    alive = torch.ones(len(e1))
-    sums = defaultdict(float)
-    for d in range(k):
-        e1, h1, m1, reward, end = net.imagine(e1, h1, m1, pick(batch['actions'], d))
-        ends = pick(batch['ends'], d).float()
-        sums['reward'] += (alive * (reward - pick(batch['rewards'], d)) ** 2).mean()
-        sums['end'] += (alive * F.binary_cross_entropy_with_logits(end, ends, reduction='none')).mean()
-        alive = alive * (1 - ends)
-        logits, values = net.predict(h1)
-        sums['model_policy'] += (alive * cross(pick(policy, d + 1), logits)).mean()
-        sums['model_value'] += (alive * 0.5 * (values - pick(returns, d + 1)) ** 2).mean()
-        sums['features'] += (alive * F.smooth_l1_loss(e1, pick(e, d + 1).detach(), reduction='none').mean(-1)).mean()
-        # Half the gradient per step back in time, as in MuZero: long unrolls do not outweigh short ones.
-        e1, h1, m1 = (0.5 * x + 0.5 * x.detach() for x in (e1, h1, m1))
-    out.update({name: value / k for name, value in sums.items()})
+    follow = lambda x, first: torch.stack([pick(x, d + first) for d in range(k)])
+    out.update(unroll(net, (pick(e, 0), pick(h, 0), pick(m, 0)), follow(batch['actions'], 0), follow(batch['rewards'], 0),
+                      follow(batch['ends'], 0), follow(e.detach(), 1), follow(batch['policy'], 1), follow(batch['returns'], 1)))
     return out
+
+
+class Lessons:
+    """Games of the given agent as the model needs them: what the agent's network made of every screen, the input,
+    the reward and the end of the game. The model must arrive at what the network makes of the real next screen."""
+
+    def __init__(self):
+        self.parts = []
+
+    @torch.no_grad()
+    def add(self, net, roll):
+        e, h, m = net.observe(roll['obs'], tuple(v[None] for v in roll['state']), roll['first'])
+        self.parts.append([x.numpy().astype(np.float16) for x in (e, h, m)]
+                          + [roll['actions'].numpy().astype(np.int8), roll['rewards'].numpy(), roll['ends'].numpy()])
+
+    def finish(self, held_out=0.1):
+        """Join everything; the last share of the games is kept for checking."""
+        e, h, m, *rest = (np.concatenate(column, 1) for column in zip(*self.parts))
+        self.arrays, self.parts = (e, h, m, *rest), []
+        self.split = max(1, int(e.shape[1] * (1 - held_out)))
+
+    def draw(self, net, size, k, rng, check=False):
+        """Arguments of unroll() for `size` random situations."""
+        e, h, m, actions, rewards, ends = self.arrays
+        t, column = rng.integers(len(e) - k, size=size), rng.integers(*((self.split, e.shape[1]) if check else (0, self.split)), size=size)
+        ahead = t + np.arange(k)[:, None]
+        real = lambda x, at: torch.from_numpy(x[at, column].astype(np.float32))
+        with torch.no_grad():
+            logits, values = net.predict(real(h, ahead + 1))
+        return ((real(e, t), real(h, t), real(m, t)), torch.from_numpy(actions[ahead, column].astype(np.int64)), real(rewards, ahead),
+                torch.from_numpy(ends[ahead, column]), real(e, ahead + 1), logits.softmax(-1), values)
+
+
+def teach_model(net, lessons, updates, c, rng, batch=512):
+    """The model alone learns from the lessons; the agent stays as it is. Returns losses on games it has not learned from."""
+    optimizer = torch.optim.Adam(net.model_parameters(), lr=1e-3, eps=1e-5)
+    for update in range(updates):
+        for group in optimizer.param_groups:
+            group['lr'] = 1e-3 * max(0.05, 1 - update / updates)
+        out = unroll(net, *lessons.draw(net, batch, c['unroll'], rng))
+        loss = sum(WEIGHTS[name] * value for name, value in out.items())
+        optimizer.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(net.model_parameters(), c['max_grad_norm'])
+        optimizer.step()
+    for q in net.agent.parameters():   # backward() went through the agent's memory and heads as well
+        q.grad = None
+    with torch.no_grad():
+        checks = [unroll(net, *lessons.draw(net, batch, c['unroll'], rng, check=True)) for _ in range(40)]
+    return {name: round(float(np.mean([x[name] for x in checks])), 5) for name in checks[0]}
 
 
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
-                num_steps=128, model_steps=1_000_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
+                num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
                 max_grad_norm=1.0, save_every=500_000, log_every=10)
 
 
@@ -393,6 +453,7 @@ def train(c, out, agent=None):
     iterations = max(1, c['steps'] // batch_size)
     settings = {**c, 'rng': rng}
     global_step, status, started, spent = 0, 'failed', time.monotonic(), dict(search=0.0, game=0.0, learning=0.0)
+    lessons = Lessons()
     first_column = 0
     for g in groups:
         g.columns = slice(first_column, first_column + g.n)
@@ -414,6 +475,7 @@ def train(c, out, agent=None):
 
             for iteration in range(1, iterations + 1):
                 model_only = global_step < c['model_steps']
+                careless = rng.choice([0, 0.05, 0.3], size=n) if model_only else np.zeros(n)   # share of random inputs per game
                 for group, rate in zip(optimizer.param_groups, rates):
                     group['lr'] = rate * max(0.05, 1 - (iteration - 1) / iterations)
                 roll = dict(obs=np.zeros((steps, n, envs.obs_dim), np.float32), first=np.zeros((steps, n), bool),
@@ -432,6 +494,7 @@ def train(c, out, agent=None):
                         action, policy, _ = search(fast, state, logits, value, 0 if model_only else c['simulations'], rng, gamma,
                                                    1.0, c['considered'], c['trust'])
                         changed += int((policy.argmax(1) != logits.argmax(1)).sum())
+                        action = np.where(rng.random(g.n) < careless[g.columns], rng.integers(envs.n_actions, size=g.n), action)
                         for name, value_ in (('obs', g.obs), ('first', g.first), ('actions', action), ('policy', policy), ('values', value)):
                             roll[name][t, g.columns] = value_
                         _, g.h, g.m = state
@@ -444,20 +507,24 @@ def train(c, out, agent=None):
                 roll = {k: tuple(map(torch.from_numpy, v)) if k == 'state' else torch.from_numpy(v) for k, v in roll.items()}
                 roll['returns'] = compute_gae(roll['rewards'], roll['values'], roll['ends'], torch.from_numpy(last), gamma,
                                               c['gae_lambda'])[1]
-                replay.append(roll)
+                if model_only:
+                    lessons.add(net, roll)
+                else:
+                    replay.append(roll)
                 if mix_levels:
                     for g in groups:
                         g.envs.set_level_weights(level_mix(window, mix_levels, c['min_level_share'])[1])
 
                 clock, stats = time.perf_counter(), defaultdict(list)
-                for _ in range(c['updates']):
-                    out_losses = losses(net, draw(replay, c['columns'], rng), settings, agent_learns=not model_only)
-                    loss = sum(WEIGHTS[name] * value for name, value in out_losses.items() if value.requires_grad)
+                if model_only and global_step >= c['model_steps']:   # the last of these iterations: now learn the model
+                    lessons.finish()
+                    stats.update({name: [value] for name, value in teach_model(net, lessons, c['model_updates'], c, rng).items()})
+                    lessons = None
+                for _ in range(0 if model_only else c['updates']):
+                    out_losses = losses(net, draw(replay, c['columns'], rng), settings)
+                    loss = sum(WEIGHTS[name] * value for name, value in out_losses.items())
                     optimizer.zero_grad()
                     loss.backward()
-                    if model_only:
-                        for q in net.agent.parameters():
-                            q.grad = None
                     if not torch.isfinite(loss):
                         raise RuntimeError('Nonfinite loss')
                     nn.utils.clip_grad_norm_(net.parameters(), c['max_grad_norm'])
@@ -474,7 +541,7 @@ def train(c, out, agent=None):
                 metrics.write(json.dumps(row) + '\n')
                 if iteration % c['log_every'] == 0 or iteration == iterations:
                     print(json.dumps({**row, 'spent': {k: round(v) for k, v in spent.items()}, 'recent': progress(window)}), flush=True)
-                if global_step // c['save_every'] != (global_step - batch_size) // c['save_every']:
+                if global_step // c['save_every'] != (global_step - batch_size) // c['save_every'] or (model_only and lessons is None):
                     save(net, out / f'step-{global_step:09d}.npz')
         status = 'finished'
     except KeyboardInterrupt:

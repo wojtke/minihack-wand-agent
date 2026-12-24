@@ -9,10 +9,10 @@ import numpy as np
 import torch
 
 from wand_agent.agents import load_agent
-from wand_agent.muzero import (DEFAULTS, Fast, MuZeroAgent, MuZeroNet, completed, draw, load, losses, save, search, train,
-                               visit_plan)
+from wand_agent.muzero import (DEFAULTS, Fast, Lessons, MuZeroAgent, MuZeroNet, completed, draw, load, losses, save, search,
+                               teach_model, train, visit_plan)
 from wand_agent.ppo import DEFAULTS as TASK
-from wand_agent.ppo import ActorCritic
+from wand_agent.ppo import ActorCritic, make_envs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -137,6 +137,44 @@ class LearningTests(unittest.TestCase):
             optimizer.step()
         self.assertLess(float(out['reward']), 0.2 * first['reward'])
         self.assertLess(float(out['end']), 0.2 * first['end'])
+
+    def test_model_learns_from_stored_games_and_leaves_the_agent_alone(self):
+        """The made-up game again: input 2 pays 1, input 3 ends the game."""
+        rng, net, lessons, t = np.random.default_rng(0), small_net(), Lessons(), torch.from_numpy
+        for _ in range(6):
+            actions = rng.integers(4, size=(32, 8))
+            ends = actions == 3
+            lessons.add(net, dict(obs=t(rng.normal(size=(32, 8, 6)).astype(np.float32)), first=t(np.vstack([np.ones((1, 8), bool), ends[:-1]])),
+                                  actions=t(actions), rewards=t((actions == 2).astype(np.float32)), ends=t(ends),
+                                  state=(torch.zeros(8, 8), torch.zeros(8, 8))))
+        lessons.finish()
+        self.assertEqual(lessons.arrays[0].shape[:2], (32, 48))
+        c, agent = dict(unroll=4, max_grad_norm=1.0), {k: v.clone() for k, v in net.agent.state_dict().items()}
+        before = teach_model(net, lessons, 1, c, rng, batch=64)
+        after = teach_model(net, lessons, 900, c, rng, batch=64)
+        self.assertLess(after['reward'], 0.2 * before['reward'])
+        self.assertLess(after['end'], 0.2 * before['end'])
+        for name, value in net.agent.state_dict().items():
+            self.assertTrue(torch.equal(value, agent[name]), name)
+        self.assertTrue(all(q.grad is None for q in net.agent.parameters()))
+
+    def test_run_from_a_given_agent_teaches_the_model_first(self):
+        with tempfile.TemporaryDirectory() as folder:
+            c = {**TASK, **json.loads((ROOT / 'configs' / 'ppo-memory.json').read_text()), **DEFAULTS}
+            c.update(lstm=16, num_steps=16, columns=4, updates=2, simulations=4, seed=0, width=32, model_updates=5)
+            envs = make_envs(c)
+            batch, agent = 16 * envs.num_envs, ActorCritic(envs.obs_dim, envs.n_actions, c['hidden'], c['activation'], True, 16, 1)
+            envs.close()
+            given = agent.actor.weight.detach().clone()
+            c.update(model_steps=2 * batch, steps=4 * batch)
+            net = train(c, Path(folder), agent)
+            rows = [json.loads(line) for line in Path(folder, 'metrics.jsonl').read_text().splitlines()]
+            self.assertEqual([r['model_only'] for r in rows], [True, True, False, False])
+            self.assertEqual(['reward' in r for r in rows], [False, True, True, True])
+            self.assertEqual(['policy' in r for r in rows], [False, False, True, True])
+            self.assertFalse(torch.equal(net.agent.actor.weight, given))
+            first = load(Path(folder, f'step-{2 * batch:09d}.npz'))   # saved after the model has learned
+            self.assertTrue(torch.equal(first.agent.actor.weight, given))
 
     def test_short_run_on_the_memory_task(self):
         with tempfile.TemporaryDirectory() as folder:

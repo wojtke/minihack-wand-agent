@@ -926,7 +926,7 @@ def main():
     played = {l: [sum(x[2].get(l, (0, 0))[k] for x in parts) for k in (0, 1)] for l in levels}
     print(json.dumps(dict(seconds=round(time.monotonic() - start), won_and_played=played,
                           lessons={k: len(v[0]) for k, v in lessons.items()})), flush=True)
-    torch.set_num_threads(a.workers)
+    torch.set_num_threads(1)   # on a busy computer two threads mostly wait for each other: 36 times slower
     model, losses = learn(lessons, a.seed, a.updates)
     report = dict(agent=[str(x) for x in a.agent], levels=levels, steps=a.steps, losses=losses, held_out=check(model, held_out),
                   seconds=round(time.monotonic() - start))
