@@ -19,6 +19,8 @@ LEVELS = TRAINED + ' EasyMirror MediumMirror HardMirror'
 STUDY = 'Pro ArenaPillars Ring River Peek4 Peek6 Horde3'    # for the studies with many variants: where there is something to lose
 RACES = ' '.join(f'Arena:race={r}' for r in range(-2, 5))   # moves of head start to the wand
 SEEDS = 1, 2, 3
+FEW = 0, 10_000, 100_000   # moves that the weaker models learn from; the others from 1 000 000
+GROUPS = 'agents', 'models', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
 # The planner: exact play against known monsters in the learned model, simple rules for the rest; and the older one, that
 # imagines whole games.
 SOLVER, RULES, ROLLOUTS = dict(copies=0, solve=1), dict(copies=0), dict(copies=4, horizon=30)
@@ -119,9 +121,7 @@ class Queue:
 
     def lessons(self, run, games=100):
         """The main experiment: one turn (the rules) or many turns ahead (exact play), with a model that has learned from 0 to 1 000 000 moves."""
-        agent, few = self.agent(run), {f'{n // 1000}k': n for n in (0, 10_000, 100_000)}
-        for label, steps in few.items():
-            self.model(run, steps, f'{run}-{label}')
+        agent, few = self.agent(run), [f'{n // 1000}k' for n in FEW]
         models = {label: self.model_file(f'{run}-{label}') for label in few} | {'1000k': self.model_file(run)}
         self.compare(run, {f'{name}-{label}': self.player(agent, model, **player) for label, model in models.items()
                            for name, player in (('rules', RULES), ('solver', SOLVER))},
@@ -169,10 +169,16 @@ def fill(queue, a):
             for seed in seeds:
                 queue.train(kind, seed)
 
+    def models():
+        queue.use(a.planning_code)
+        for run in every + left_out:
+            queue.model(run)
+        for seed in SEEDS:
+            for steps in FEW:
+                queue.model(f'easypro-s{seed}', steps, f'easypro-s{seed}-{steps // 1000}k')
+
     def planning():
         queue.use(a.planning_code)
-        for run in every:
-            queue.model(run)
         for run in every:
             queue.ladder(run)
         for seed in SEEDS:
@@ -208,7 +214,6 @@ def fill(queue, a):
         """Agents that have never met one kind of map, with a planner whose model has not met it either."""
         queue.use(a.planning_code)
         for run in left_out:
-            queue.model(run)
             queue.compare(run, dict(solver=queue.player(queue.agent(run), queue.model_file(run), **SOLVER)), [f'model-{run}'])
 
     def maps():
@@ -222,10 +227,10 @@ def fill(queue, a):
         queue.use(a.code)
         queue.train('all', 1, 'long-s1', '--steps 100000000')
 
-    groups = dict(agents=agents, planning=planning, studies=studies, student=student, muzero=muzero, older=older, unseen=unseen, maps=maps, long=long)
-    for name in a.groups or groups:
+    jobs = dict(zip(GROUPS, (agents, models, planning, studies, student, muzero, older, unseen, maps, long)))
+    for name in a.groups or GROUPS:
         if name != 'muzero' or a.muzero is not None:   # its settings are decided by short trials first
-            groups[name]()
+            jobs[name]()
 
 
 def main():
@@ -237,8 +242,7 @@ def main():
     p.add_argument('--day', type=int, default=60, help='Percent of the computer the jobs may take until 22:00')
     p.add_argument('--night', type=int, default=80)
     p.add_argument('--python', default=PYTHON)
-    p.add_argument('--groups', nargs='+', choices=('agents', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'),
-                   help='Default: all, in the order of importance')
+    p.add_argument('--groups', nargs='+', choices=GROUPS, help='Default: all, in the order of importance')
     p.add_argument('--muzero', help='Settings of the MuZero training, e.g. "--imitate 0.1"; without them no MuZero jobs')
     a = p.parse_args()
     queue = Queue(a.runs, a.code, a.python)
