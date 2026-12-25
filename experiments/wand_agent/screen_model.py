@@ -8,14 +8,14 @@ its own small network that looks only at what is near it, so that what was learn
 hold on another:
     player   does the step succeed, does game time pass, which question does the game ask next,
              is the object picked up, is the level finished
-    monster  the square a monster goes to, from the terrain around it and the way to the player
+    monster  the square a monster goes to: how much closer to the player is every square around it, is it free
     ray      is a monster killed by a zap
     bounce   does the ray come back and kill the player
     goal     does a kill win the level
     harm     the player's hit points once the monsters have moved (0: dead)
     message  which of the known game messages is shown
     reward   what the change is worth (linear in the events above)
-    place    behind which part of the edge of the known map the wand (the stairs) can be, while it has not been seen
+    place    which of the squares that have not been seen are floor: the wand (the stairs) can lie there
 Directions are turned and mirrored so that all eight look the same to the networks.
 
 Scenes holds many situations as arrays, real or imagined; Dream plays many imagined games at once,
@@ -62,6 +62,12 @@ def one_hot(index, size):
     if size not in _eyes:
         _eyes[size] = np.eye(size, dtype=np.float32)
     return _eyes[size][np.minimum(np.maximum(index, 0), size - 1)]
+
+
+def at_least(number, size):
+    """[n, size] number >= 0, 1, ..., size - 1. For amounts and distances: what was learned about 7 holds for 8 as well until
+    the lessons say otherwise, while with one_hot a rare number tells the network nothing."""
+    return (np.asarray(number)[:, None] >= np.arange(size)).astype(np.float32)
 
 
 def hp_bin(fraction):
@@ -299,9 +305,12 @@ def approach(ways, mx, my, px, py, squares, rng):
 
 # --- the wand and the stairs that have not been found --------------------------------------
 
-THINGS = WAND, STAIRS = 0, 1
+WAND, STAIRS = 0, 1
 DARK_STEPS = 4     # they are imagined at most so many steps behind the edge of what has been seen
 PLACE_WINDOW = 4   # the network sees the map 4 squares around a place
+ENTRIES = 8        # so many ways into the unknown are put in the best order, see Guesses
+PATIENCE = 0.95    # a thing found one turn later is worth so much less
+MISS = 0.6         # what a missed zap is still worth to somebody who can zap again: the wand holds only a few charges
 
 
 def steps_to(terrain, target):
@@ -324,9 +333,9 @@ def steps_to(terrain, target):
     return np.array(distance, np.int32).reshape(H + 2, wide)[1:-1, 1:-1]
 
 
-def follow(s, rows, field):
-    """Walking in the scenes `rows` down their distance fields [n, H, W] -> (input, arrived, no way on)."""
-    x, y, k = s.x[rows], s.y[rows], np.arange(len(rows))
+def follow(s, rows, field, which=None):
+    """Walking in the scenes `rows` down the distance fields field[which] [n, H, W] -> (input, arrived, no way on)."""
+    x, y, k = s.x[rows], s.y[rows], np.arange(len(rows)) if which is None else which
     nx, ny = np.clip(x[:, None] + MOVES[:, 0], 0, W - 1), np.clip(y[:, None] + MOVES[:, 1], 0, H - 1)
     ahead = field[k[:, None], ny, nx]
     taken = (s.alive[rows][:, None] & (s.mx[rows][:, None] == nx[..., None]) & (s.my[rows][:, None] == ny[..., None])).any(-1)
@@ -348,7 +357,7 @@ class Places:
     """Where can an unseen thing be? Unknown squares, not looked at, up to DARK_STEPS steps behind known floor.
 
     x, y, steps: the places; entry: the known floor square [n, 2] where the way there leaves the known map;
-    carve(i): the map with this way as floor."""
+    carve(numbers): the map with the ways to these places as floor."""
 
     def __init__(self, terrain, looked):
         self.terrain, self.looked, wide = terrain, looked, W + 2
@@ -375,40 +384,77 @@ class Places:
     def __len__(self):
         return len(self.index)
 
-    def inputs(self, what, flip=(1, 1)):
-        """What the network sees around every place when it looks for the thing `what`; flip: -1 mirrors the
-        picture left-right or up-down."""
+    def inputs(self, flip=(1, 1)):
+        """What the network sees around every place; flip: -1 mirrors the picture left-right or up-down."""
         r = PLACE_WINDOW
         planes = np.zeros((3, H + 2 * r, W + 2 * r), np.float32)
         planes[:, r:-r, r:-r] = self.terrain == FLOOR, self.terrain == WALL, self.looked & (self.terrain == UNKNOWN)
         dy, dx = np.mgrid[-r:r + 1, -r:r + 1]
         around = planes[:, self.y[:, None] + r + flip[1] * dy.ravel(), self.x[:, None] + r + flip[0] * dx.ravel()]
-        return np.concatenate([np.moveaxis(around, 0, 1).reshape(len(self), -1), one_hot(self.steps - 1, DARK_STEPS),
-                               np.full((len(self), 1), what, np.float32)], 1)
+        return np.concatenate([np.moveaxis(around, 0, 1).reshape(len(self), 3 * (2 * r + 1) ** 2), one_hot(self.steps - 1, DARK_STEPS)], 1)
 
-    def carve(self, i):
-        out, square = self.terrain.copy(), self.index[i]
-        while self.parent[square] != square:
-            out[square // (W + 2) - 1, square % (W + 2) - 1] = FLOOR
-            square = self.parent[square]
+    def carve(self, numbers):
+        out = self.terrain.copy()
+        for square in self.index[numbers]:
+            while self.parent[square] != square:
+                out[square // (W + 2) - 1, square % (W + 2) - 1] = FLOOR
+                square = self.parent[square]
         return out
 
 
-PLACE_INPUTS = 3 * (2 * PLACE_WINDOW + 1) ** 2 + DARK_STEPS + 1
+PLACE_INPUTS = 3 * (2 * PLACE_WINDOW + 1) ** 2 + DARK_STEPS
 
 
 class Guesses:
     """The wand or the stairs have not been found: `count` places where they may be, drawn with the chances of the
-    model. terrain: the map with the way to the place; fields: steps to it from every square."""
+    model. terrain: the map with all these places and the ways there as floor; fields: steps to each place on it."""
 
-    def __init__(self, what, places, chance, count, rng):
+    def __init__(self, what, places, chance, ways, count, rng, first=None):
+        """ways: Ways of the known map. first: so many of the guesses come first, spread over the places as evenly as all of them."""
         self.what = what
         # Evenly spread draws: a place with chance 0.25 gets one or two of 6 guesses, never none by bad luck.
         pick = np.searchsorted(np.cumsum(chance), (rng.random() + np.arange(count)) / count * (1 - 1e-9) * chance.sum())
-        pick = rng.permutation(np.minimum(pick, len(chance) - 1))
+        pick = np.minimum(pick, len(chance) - 1)
+        early = np.zeros(count, bool)
+        early[((np.arange(first or count) + 0.5) * count / (first or count)).astype(int)] = True
+        pick = np.concatenate([rng.permutation(pick[early]), rng.permutation(pick[~early])])
         self.x, self.y, self.entry = places.x[pick], places.y[pick], places.entry[pick]
-        self.terrain = np.stack([places.carve(i) for i in pick])
-        self.fields = np.stack([steps_to(m, (x, y)) for m, x, y in zip(self.terrain, self.x, self.y)])
+        self.terrain = places.carve(np.unique(pick))
+        fields = {i: steps_to(self.terrain, (int(places.x[i]), int(places.y[i]))) for i in np.unique(pick)}
+        self.fields = np.stack([fields[i] for i in pick])
+        self.behind = self.fields[np.arange(count), self.entry[:, 1], self.entry[:, 0]]   # steps from the entry to the place
+        self.order(places, chance, ways)
+        same = (self.entry[:, None] == self.doors[None]).all(-1)
+        self.door = np.where(same.any(1), same.argmax(1), -1)                                # the entry of every guess as a number, or -1
+
+    def entries(self):
+        return list(dict.fromkeys((int(x), int(y)) for x, y in self.entry))
+
+    def order(self, places, chance, ways):
+        """In which order should the entries be looked into? worth[S, i]: what the entries of the set S (bits) are worth to
+        a player at entry i who takes them in the best order, when a find is worth PATIENCE ** (turns from now).
+        A small travelling salesman, solved exactly from small sets to large ones (Held and Karp)."""
+        doors, which = np.unique(places.entry, axis=0, return_inverse=True)
+        mass = np.bincount(which.ravel(), chance) / chance.sum()
+        best = np.argsort(-mass, kind='stable')[:ENTRIES]
+        self.doors, self.mass, m = doors[best], np.zeros(ENTRIES), len(best)
+        self.mass[:m] = mass[best]
+        self.at = ways.index[self.doors[:, 1], self.doors[:, 0]]
+        discount = PATIENCE ** (ways.steps[np.ix_(self.at, self.at)] + 2.)        # one step to look inside, one back
+        self.worth = np.zeros((1 << ENTRIES, ENTRIES))
+        sets = np.arange(1 << m)
+        size = sum((sets >> j) & 1 for j in range(m))
+        for k in range(1, m + 1):
+            for j in range(m):
+                s = sets[(size == k) & ((sets >> j) & 1 == 1)]
+                self.worth[s, :m] = np.maximum(self.worth[s, :m], (self.mass[j] + self.worth[s ^ (1 << j), j])[:, None] * discount[None, :, j])
+
+    def first(self, x, y, ways):
+        """The entry that a player on the square (x, y) looks into first."""
+        m = len(self.doors)
+        rest = self.worth[((1 << m) - 1) ^ (1 << np.arange(m)), np.arange(m)]
+        value = PATIENCE ** (ways.steps[ways.index[y, x], self.at] + 1.) * (self.mass[:m] + rest)
+        return tuple(int(v) for v in self.doors[value.argmax()])
 
 
 # --- inputs of the networks ---------------------------------------------------------------
@@ -457,12 +503,18 @@ def monster_inputs(s, px, py):
     ground = np.where(inside, s.terrain[s.map[row][:, None], np.clip(qy, 0, H - 1), np.clip(qx, 0, W - 1)], UNKNOWN)
     others = (s.alive[row][:, None] & (s.mx[row][:, None] == qx[..., None]) & (s.my[row][:, None] == qy[..., None])).any(-1)
     far, near = np.maximum(np.abs(dx), np.abs(dy)), np.minimum(np.abs(dx), np.abs(dy))
-    inputs = np.concatenate([ground == UNKNOWN, ground == WALL, ground == WATER, others, one_hot(far, 13),
-                             one_hot(near, 13), one_hot(far - near, 6), one_hot(s.still[row, m], STILL)], 1)
+    inputs = np.concatenate([ground == UNKNOWN, ground == WALL, ground == WATER, others, at_least(far, 13),
+                             at_least(near, 13), at_least(far - near, 6), one_hot(s.still[row, m], STILL)], 1)
     return np.stack([row, m], 1), inputs.astype(np.float32), offsets
 
 
 MONSTER_INPUTS = 4 * 25 + 13 + 13 + 6 + STILL
+
+
+def ground_of(inputs):
+    """[n, 25] what the squares are that the monsters can reach (FLOOR, UNKNOWN, WALL, WATER), read from monster_inputs."""
+    kinds = inputs[:, :75].reshape(-1, 3, 25)
+    return np.where(kinds.any(1), 1 + kinds.argmax(1), FLOOR)
 
 
 def free_way(s, action):
@@ -483,44 +535,69 @@ def ray_inputs(s, action):
     along = np.maximum(dx * sx, dy * sy)                                   # squares forward in the ray's direction
     side = np.maximum(np.abs(dx - along * sx), np.abs(dy - along * sy))    # squares off its line
     diagonal = (sx != 0) & (sy != 0)
+    return np.stack([row, m], 1), ray_input(along, side, way[row], diagonal)
+
+
+def ray_input(along, side, way, diagonal):
+    """along: squares from the player to the monster in the direction of the ray; side: squares off its line; way: free_way."""
     on = (side == 0) & (along > 0)
-    return np.stack([row, m], 1), np.concatenate([
-        one_hot(np.where(on & (along <= REACH), along, 0), REACH + 1), one_hot(way[row], REACH + 1), one_hot(side, 3),
-        np.stack([on, along > way[row], diagonal], 1)], 1).astype(np.float32)
+    return np.concatenate([
+        at_least(np.where(on & (along <= REACH), along, 0), REACH + 1), at_least(way, REACH + 1), one_hot(side, 3),
+        np.stack([on, along > way, diagonal], 1)], 1).astype(np.float32)
 
 
 RAY_INPUTS = 2 * (REACH + 1) + 3 + 3
+BEYOND = RAY_INPUTS - 2   # the input "the wall is closer than the monster"
 
 
-def bounce_inputs(s, action):
+def first_in_line(which, x, n):
+    """[n] squares to the nearest monster in the line of the ray, 0: nobody within reach. (which, x): ray_inputs."""
+    far, along = np.full(n, REACH + 1), x[:, :REACH + 1].sum(1).astype(int) - 1
+    np.minimum.at(far, which[along > 0, 0], along[along > 0])
+    return far % (REACH + 1)
+
+
+def bounce_inputs(s, action, far):
+    """Does the ray come back and kill the player? far: squares to the first monster in line (a hit costs the ray two squares)."""
     way, step = free_way(s, action)
-    return np.concatenate([one_hot(way, REACH + 1), (step != 0).all(-1)[:, None]], 1).astype(np.float32)
+    return np.concatenate([at_least(way, REACH + 1), np.stack([(step != 0).all(-1), (far > 0) & (far <= way)], 1)], 1).astype(np.float32)
 
 
-BOUNCE_INPUTS = REACH + 2
+BOUNCE_INPUTS = REACH + 1 + 2
 
 
-def kill_inputs(s, others):
-    """Does the kill itself win the game? It does in some levels (Easy); in the others the stairs do.
-    others: [B] are more monsters alive."""
+def kill_inputs(s, others, far, way):
+    """Does the kill itself win the game? It does in some levels (Easy); in the others the stairs do. Even in Easy not every
+    kill counts: MiniHack reads only the last message of a turn, and "The death ray bounces!" replaces "You kill the
+    minotaur!" when the ray flies on to the wall. So it matters how far the monster is and how far the wall.
+    others: [B] are more monsters alive; far: squares to the first monster in line; way: free_way."""
     floor = (s.terrain == FLOOR).sum((1, 2))[s.map]
-    return np.concatenate([one_hot(floor // 8, 16), np.stack([s.exits.any(1), others], 1)], 1).astype(np.float32)
+    return np.concatenate([one_hot(floor // 8, 16), np.stack([s.exits.any(1), others], 1),
+                           at_least(far, REACH + 1), at_least(way, REACH + 1)], 1).astype(np.float32)
 
 
-KILL_INPUTS = 16 + 2
+KILL_INPUTS = 16 + 2 + 2 * (REACH + 1)
 
 
 def nearness(s, x, y):
-    """[B, 3] living monsters 1, 2 and 3 squares from the square (one that is next to it can hit at once)."""
-    distance = np.maximum(np.abs(s.mx - x[:, None]), np.abs(s.my - y[:, None]))
-    return np.stack([((distance <= 1) & s.alive).sum(1), ((distance == 2) & s.alive).sum(1),
-                     ((distance == 3) & s.alive).sum(1)], 1)
+    """[B, 3] living monsters 1, 2 and 3 squares from the square: one that is next to it can hit at once, one 2 squares away
+    can step closer and hit. Behind a wall it cannot: 2 counts only with a free square between them, else it is a 3."""
+    distance = np.where(s.alive, np.maximum(np.abs(s.mx - x[:, None]), np.abs(s.my - y[:, None])), FAR)
+    row, m = np.nonzero(distance == 2)
+    if len(row):
+        qx, qy = x[row][:, None] + MOVES[:, 0], y[row][:, None] + MOVES[:, 1]                 # next to the player ...
+        close = np.maximum(np.abs(s.mx[row, m][:, None] - qx), np.abs(s.my[row, m][:, None] - qy)) == 1   # ... and to the monster
+        inside = (qx >= 0) & (qx < W) & (qy >= 0) & (qy < H)
+        floor = s.terrain[s.map[row][:, None], np.clip(qy, 0, H - 1), np.clip(qx, 0, W - 1)] == FLOOR
+        blocked = ~(close & inside & floor).any(1)
+        distance[row[blocked], m[blocked]] = 3
+    return np.stack([(distance <= 1).sum(1), (distance == 2).sum(1), (distance == 3).sum(1)], 1)
 
 
 def harm_inputs(hp, near, time):
     """near: nearness() of the player after their own step, before the monsters move and hit."""
-    return np.concatenate([one_hot(hp_bin(hp), HP_BINS + 1), one_hot(near[:, 0], 4), one_hot(near[:, 1], 3),
-                           one_hot(near[:, 2], 2), time[:, None]], 1).astype(np.float32)
+    return np.concatenate([at_least(hp_bin(hp), HP_BINS + 1), at_least(near[:, 0], 4), at_least(near[:, 1], 3),
+                           at_least(near[:, 2], 2), time[:, None]], 1).astype(np.float32)
 
 
 HARM_INPUTS = HP_BINS + 1 + 4 + 3 + 2 + 1
@@ -542,13 +619,63 @@ def net(inputs, hidden, outputs):
     return nn.Sequential(nn.Linear(inputs, hidden), nn.ReLU(), nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, outputs))
 
 
+class MonsterNet(nn.Module):
+    """Where does a monster go? One network gives a score to each of the 25 squares that it can reach: how much closer to the
+    player is the square, is it free, are there better ones? The inputs are those of monster_inputs, which show the whole
+    neighbourhood. A network that gets them as they are knows only the surroundings it has met: until 25.12 that was the case,
+    and on new kinds of maps, with water or pillars in the way, it was no better than guessing."""
+
+    def __init__(self, hidden):
+        super().__init__()
+        self.score = net(SQUARE_INPUTS, hidden, 1)
+        self.register_buffer('enters', torch.tensor([1., 1., 0., 0.]))   # what monsters step on: share of FLOOR, UNKNOWN, WALL, WATER
+        self.length = np.abs(PATCH).max(1)                               # steps to each square
+        self.one, self.two = (np.nonzero(self.length == k)[0] for k in (1, 2))
+        self.beside = np.abs(PATCH[self.one][:, None] - PATCH[self.two][None]).max(-1) == 1   # [8, 16] does the first step lead there?
+
+    def squares(self, x):
+        """[n, MONSTER_INPUTS] -> [n, 25] can the monster be on this square next, and the inputs of those squares"""
+        x, n, one, two = np.asarray(x) > 0, len(x), self.one, self.two
+        blocks = x[:, :75].reshape(n, 3, 25)
+        kinds = np.concatenate([~blocks.any(1, keepdims=True), blocks], 1)   # FLOOR, UNKNOWN, WALL, WATER
+        way = np.stack([x[:, 100:113].sum(1), x[:, 113:126].sum(1)], 1)[:, None] - 1 - PATCH   # from every square to the player
+        distance, steps = (way ** 2).sum(-1), np.abs(way).max(-1)
+        free = kinds[:, self.enters.numpy() > 0.001].any(1) & ~x[:, 75:100] & (distance > 0)
+        near = np.where(free[:, one], distance[:, one], 10 ** 6)
+        rank = (near[:, None] < near[:, :, None]).sum(-1)                    # how many squares one step away are better
+        first = free[:, one] & (rank == 0)                                   # the best first steps, and what can be reached from them
+        after = np.where(free[:, two] & (first @ self.beside), distance[:, two], 10 ** 6)
+        out = np.zeros((n, 25, SQUARE_INPUTS), np.float32)
+        out[:, :, :4] = kinds.transpose(0, 2, 1)
+        out[:, np.arange(25), 4 + self.length] = 1
+        out[:, :, 7] = free
+        out[:, two, 8] = free[:, two] & (free[:, one] @ self.beside)         # two steps away: is there a way?
+        out[:, one, 9:13] = (rank[..., None] >= np.arange(1, 5)) & free[:, one, None]
+        out[:, one, 13] = free[:, one] & ((near[:, None] == near[:, :, None]).sum(-1) > 1)
+        out[:, two, 14] = (after < 10 ** 6) & (after == after.min(1, keepdims=True))
+        out[:, :, 15:19] = steps[..., None] >= np.arange(1, 5)
+        out[:, :, 19:23] = (steps - steps[:, 12:13])[..., None] >= np.arange(-1, 3)
+        out[:, :, 23:36], out[:, :, 36:] = x[:, None, 100:113], x[:, None, -STILL:]
+        free[:, 12] = True                                                   # it can always stay
+        return torch.from_numpy(free), torch.from_numpy(out[free])
+
+    def forward(self, x):
+        free, squares = self.squares(x)
+        out = torch.full(free.shape, -15.)                                   # it has happened, but do not count on it
+        out[free] = self.score(squares)[:, 0]
+        return out
+
+
+SQUARE_INPUTS = 36 + STILL
+
+
 class ScreenModel(nn.Module):
     def __init__(self, messages=(), hidden=64):
         super().__init__()
         self.messages = list(messages)   # class k of the message network is messages[k]; class 0 = no message
         self.hidden = hidden
         self.player = net(PLAYER_INPUTS, hidden, sum(PLAYER_OUTPUTS.values()))
-        self.monster = net(MONSTER_INPUTS, 2 * hidden, len(PATCH))
+        self.monster = MonsterNet(hidden // 2)
         self.ray = net(RAY_INPUTS, hidden, 1)
         self.bounce = net(BOUNCE_INPUTS, hidden // 2, 1)
         self.goal = net(KILL_INPUTS, hidden // 4, 1)
@@ -559,9 +686,12 @@ class ScreenModel(nn.Module):
         self.register_buffer('pace', torch.tensor([0., 1., 0.]).repeat(STILL, 1))   # chance to move 0, 1, 2 squares, by `still`
 
     @torch.inference_mode()
-    def place_chance(self, places, what):
-        """Chance of every unseen place to hold the wand (or the stairs), or to be on the way there."""
-        return self.place(torch.from_numpy(places.inputs(what)))[:, 0].softmax(0).numpy().astype(float)
+    def place_chance(self, places):
+        """Chance of every unseen place to hold the wand (or the stairs). They can be on any floor square, so what has to
+        be learned is which unseen squares are floor. That holds on a new map too: until 25.12 the network learned where
+        the wand lies, and on a kind of map it did not know it gave a whole unseen room less than one hidden corner."""
+        floor = self.place(torch.from_numpy(places.inputs()))[:, 0].sigmoid().numpy().astype(float)
+        return floor / floor.sum()
 
     def message_codes(self):
         """[N_MESSAGES, 64] text inputs of the agent for every known message."""
@@ -599,25 +729,42 @@ class Root:
         self.scene, self.elapsed, self.state, self.logits, self.values = scene, elapsed, state, logits, values
         self.killed = killed
         self.hidden, self.guesses = hidden, guesses
+        self.wand_way = self._way(scene, scene.ox, scene.oy, scene.present & scene.is_wand & ~scene.wand[:, None])
+        self.exit_way = self._way(scene, scene.ex, scene.ey, scene.exits)
         self.visits, self.on_item, self.text = memory.visits, memory.on_item, memory.text
         items = set(map(int, raw['inv_letters'][raw['inv_letters'] != 0]))
         self.items, self.inventory = len(items), np.array([ord(k) in items for k in KEYS], np.float32)
         self.message = encode_message(text(raw['message']))
 
+    @staticmethod
+    def _way(scene, x, y, there):
+        """Steps from every square to the closest of the things that are there."""
+        ways = [steps_to(scene.terrain[0], (int(a), int(b))) for a, b in zip(x[0, there[0]], y[0, there[0]])]
+        return np.min(ways, 0) if ways else np.full((H, W), FAR, np.int32)
+
+
+def choose(logits, visits, rng):
+    """The agent's own input: its first choice, or a draw from its policy on a square it keeps coming back to."""
+    best = logits.argmax(1)
+    looping = visits >= 3
+    if looping.any():
+        best[looping] = (logits[looping] + rng.gumbel(size=(int(looping.sum()), logits.shape[1]))).argmax(1)
+    return best
+
 
 class Dream:
     """Many imagined games. Row i starts from roots[start[i]]."""
 
-    def __init__(self, model, policy, roots, start, rng, dice=None):
+    def __init__(self, model, policy, roots, start, rng, dice=None, first=0):
         """policy: the agent's network (ppo.ActorCritic). dice: rows with the same number see the same dice, so
-        that plans are compared under the same luck (default: every row has its own).
+        that plans are compared under the same luck (default: every row has its own). first: the first of the
+        root's guesses to use, one per number.
 
         A death is not drawn: `weight` holds the chance that the player of each game is still alive, and
         step() returns expected rewards. The score is the same on average and much less noisy.
 
         While the wand (or later the stairs) has not been found, every imagined game hides it in one of the places
-        of root.guesses. When the way there comes into view the player walks there and takes it, whatever the plan
-        was: in the real game the planner would decide anew at that moment, and the agent alone may not see the chance."""
+        of root.guesses. Once a plan is carried out, or when the hidden thing comes into view, the player follows guide()."""
         self.model, self.policy, self.rng, self.n = model, policy, rng, len(start)
         self.codes, self.worth = model.message_codes(), model.worth.numpy()
         self.s = Scenes.join([r.scene for r in roots]).take(start)
@@ -635,20 +782,29 @@ class Dream:
         self.rows = np.arange(self.n)
         self.dice = self.rows if dice is None else np.asarray(dice)
         self.sets = int(self.dice.max(initial=0)) + 1
-        self.pace, self.ways = np.cumsum(model.pace.numpy(), 1), {}
-        self.known_map = self.s.map.copy()
-        self.searching, self.fetching, self.stairs = (np.zeros(self.n, bool) for _ in range(3))
-        self.place_map, self.place, self.entry = np.zeros(self.n, int), np.zeros((self.n, 2), int), np.zeros((self.n, 2), int)
-        self.fields, plain = {}, len(self.s.terrain)
+        self.pace, self.ways, self.closed = np.cumsum(model.pace.numpy(), 1), {}, model.monster.enters.numpy() < 0.001
+        self.searching, self.fetching, self.stairs, self.aiming = (np.zeros(self.n, bool) for _ in range(4))
+        self.root = np.asarray(start).copy()
+        # The guessed places of all roots in one list. guess: the first one of the row's root; mine: the one where the
+        # hidden thing is in this game; the map of the game has all guesses of the root as floor.
+        self.guess, self.mine, guessed = np.zeros(self.n, int), np.zeros(self.n, int), [r.guesses for r in roots if r.guesses is not None]
+        count = len(guessed[0].x) if guessed else 0
         for i, root in enumerate(roots):
-            rows = np.nonzero(np.asarray(start) == i)[0]
-            if root.guesses is not None and len(rows):
-                g, k = root.guesses, (self.dice[rows] - self.dice[rows].min()) % len(root.guesses.x)
-                self.searching[rows], self.stairs[rows], self.place_map[rows] = True, g.what == STAIRS, len(self.s.terrain) + k
-                self.place[rows], self.entry[rows] = np.stack([g.x[k], g.y[k]], 1), g.entry[k]
-                self.s.terrain = np.concatenate([self.s.terrain, g.terrain])
-                self.fields[i] = g.fields
-        self.fields, self.plain = np.concatenate(list(self.fields.values())) if self.fields else None, plain
+            rows, g = np.nonzero(self.root == i)[0], root.guesses
+            if g is not None and len(rows):
+                self.searching[rows], self.stairs[rows], self.guess[rows] = True, g.what == STAIRS, guessed.index(g) * count
+                self.mine[rows] = self.guess[rows] + (first + self.dice[rows] - self.dice[rows].min()) % count
+                self.s.map[rows], self.s.terrain = len(self.s.terrain), np.concatenate([self.s.terrain, g.terrain[None]])
+        self.checked, self.sought = np.zeros((2, self.n, count), bool)   # places that this player has seen; that the plan wants to see
+        # All ways that guide() may follow: to the wand and to the stairs of every root, and to every guessed place.
+        self.ways_to = np.stack([r.wand_way for r in roots] + [r.exit_way for r in roots])
+        self.first = len(self.ways_to)
+        if guessed:
+            self.fields, self.behind, self.gx, self.gy, self.entry, self.door = (
+                np.concatenate([getattr(g, name) for g in guessed]) for name in ('fields', 'behind', 'x', 'y', 'entry', 'door'))
+            self.ways_to = np.concatenate([self.ways_to, self.fields])
+            # By root: the chance of every entry and the worth of every set of entries, see Guesses.order.
+            self.mass, self.worths = (np.stack([getattr(r.guesses or guessed[0], name) for r in roots]) for name in ('mass', 'worth'))
         self.seen = self.s.alive.copy()
         for i, root in enumerate(roots):   # every imagined game takes one guess for each monster out of sight
             rows = np.nonzero(np.asarray(start) == i)[0]
@@ -662,7 +818,7 @@ class Dream:
         """Go on with these games only: imagined games end at different times."""
         self.s = self.s.take(rows)
         for name in ('visits', 'inventory', 'items', 'elapsed', 'last_message', 'killed', 'over', 'won', 'weight', 'logits', 'values', 'seen', 'dice',
-                     'known_map', 'searching', 'fetching', 'stairs', 'place_map', 'place', 'entry'):
+                     'searching', 'fetching', 'stairs', 'guess', 'mine', 'checked', 'sought', 'root', 'aiming'):
             setattr(self, name, getattr(self, name)[rows])
         if self.state is not None:
             index = torch.from_numpy(rows)
@@ -695,16 +851,18 @@ class Dream:
         killed, death = np.zeros(self.n, bool), np.zeros(self.n)
         if zapped.any():
             which, x = ray_inputs(s, action)
-            use = zapped[which[:, 0]]
+            far, use = first_in_line(which, x, self.n), zapped[which[:, 0]]
+            death = np.where(zapped, 1 / (1 + np.exp(-run(self.model.bounce, bounce_inputs(s, action, far))[:, 0])), 0)
             if use.any():
                 r, m = which[use].T
-                hit = self._yes(run(self.model.ray, x[use])[:, 0], r, m)
+                # Never behind a wall: nobody aims at a monster that is not in view, so there are no lessons about that.
+                hit = self._yes(run(self.model.ray, x[use])[:, 0], r, m) & (x[use, BEYOND] == 0)
                 r, m = r[hit], m[hit]
                 s.alive[r, m] = False
                 killed[r] = True
                 if killed.any():
-                    success |= killed & self._yes(run(self.model.goal, kill_inputs(s, s.alive.any(1)))[:, 0])
-            death = np.where(zapped, 1 / (1 + np.exp(-run(self.model.bounce, bounce_inputs(s, action))[:, 0])), 0)
+                    won = run(self.model.goal, kill_inputs(s, s.alive.any(1), far, free_way(s, action)[0]))[:, 0]
+                    success |= killed & self._yes(won)
         # The player's step.
         step = MOVES[np.minimum(action, 7)] * moved[:, None]
         s.x, s.y = np.clip(s.x + step[:, 0], 0, W - 1), np.clip(s.y + step[:, 1], 0, H - 1)
@@ -727,7 +885,9 @@ class Dream:
             r, m = which.T
             logits = run(self.model.monster, x[use])
             nx, ny = s.mx[r, m][:, None] + offsets[..., 0], s.my[r, m][:, None] + offsets[..., 1]
-            taken = (nx == s.x[r][:, None]) & (ny == s.y[r][:, None])   # two things cannot stand on one square
+            closed = self.closed[ground_of(x[use])]                      # no monster was ever seen to enter such a square
+            closed[:, len(PATCH) // 2] = False                           # it can always stay
+            taken = closed | (nx == s.x[r][:, None]) & (ny == s.y[r][:, None])   # two things cannot stand on one square
             pick = self._sample(np.where(taken, -1e9, logits), r, m)
             k = np.arange(len(r))
             nx, ny = np.clip(nx[k, pick], 0, W - 1), np.clip(ny[k, pick], 0, H - 1)
@@ -739,7 +899,7 @@ class Dream:
             s.still[r, m] = np.where(stays, np.minimum(np.maximum(s.still[r, m], 1) + 1, STILL - 1), 1)
         harm = run(self.model.harm, harm_inputs(s.hp, near, time))
         chance = np.exp(harm - harm.max(1, keepdims=True))
-        fatal = np.where(live & time & ~success, chance[:, 0] / chance.sum(1), 0)
+        fatal = np.where(live & time, chance[:, 0] / chance.sum(1), 0)   # on the stairs too: monsters move before the game looks who won
         death = 1 - (1 - death) * (1 - fatal)
         harm[:, 0] = -1e9                                       # hit points if the player lives on
         hp = self._sample(harm)
@@ -770,43 +930,147 @@ class Dream:
         return np.where(live, reward, 0.0)
 
     def _look(self):
-        """The hidden thing comes into view: from the square where the way to it starts, or in a straight line."""
+        """Which places does the player see now? Those in a straight line, with no known wall in between."""
         s, r = self.s, np.nonzero(self.searching)[0]
-        x, y = self.place[r].T
-        sees = (np.maximum(np.abs(x - s.x[r]), np.abs(y - s.y[r])) <= 8) & in_sight(s, r, x, y, dark=True)
-        sees |= (self.entry[r, 0] == s.x[r]) & (self.entry[r, 1] == s.y[r])
-        r, x, y, stairs = r[sees], x[sees], y[sees], self.stairs[r[sees]]
+        every = self.guess[r][:, None] + np.arange(self.checked.shape[1])
+        x, y = self.gx[every], self.gy[every]
+        near = np.maximum(np.abs(x - s.x[r][:, None]), np.abs(y - s.y[r][:, None])) <= 8
+        i, k = np.nonzero(near & ~self.checked[r])
+        self.checked[r[i], k] = in_sight(s, r[i], x[i, k], y[i, k], dark=True)
+        r = r[self.checked[r, self.mine[r] - self.guess[r]]]     # there it is
+        stairs = self.stairs[r]
         for k, there, places in ((r[~stairs], s.present, (s.ox, s.oy)), (r[stairs], s.exits, (s.ex, s.ey))):
             free = ~there[k]
             slot = np.where(free.any(1), free.argmax(1), there.shape[1] - 1)
             there[k, slot] = True
-            places[0][k, slot], places[1][k, slot] = self.place[k].T
+            places[0][k, slot], places[1][k, slot] = self.gx[self.mine[k]], self.gy[self.mine[k]]
             if there is s.present:
                 s.is_wand[k, slot] = True
-        s.map[r], self.searching[r], self.fetching[r] = self.place_map[r], False, True
+        self.searching[r], self.fetching[r] = False, True
+
+    def aim(self, targets):
+        """targets [n, 2]: where the plans walk to. A walk to a square from which hidden places can be seen has done
+        its work when they have been seen, see `looked`."""
+        r = np.nonzero(self.searching)[0]
+        if len(r):
+            self.sought[r] = (self.entry[self.guess[r][:, None] + np.arange(self.checked.shape[1])] == targets[r][:, None]).all(-1)
+
+    @property
+    def looked(self):
+        return self.sought.any(1) & (self.checked | ~self.sought).all(1)
 
     @property
     def taken(self):
         """Games in which the hidden wand has just been found and picked up."""
         return self.fetching & self.s.wand & ~self.stairs
 
-    def fetch(self, own):
-        """The agent's own inputs, but where the hidden thing has come into view: the way to it, then pick it up."""
-        self.fetching &= ~self.s.wand | self.stairs
-        r = np.nonzero(self.fetching & (self.s.mode == NO_PROMPT))[0]
+    def guide(self, own, free):
+        """What a player does who follows simple rules (free: the rows where the plan is carried out), else `own`:
+            the wand (or the stairs) is in view    go there on the shortest way and pick it up
+            it is not                              look into the next place where it may be, in the best order
+            the wand is in hand                    zap, or make one step to a better place first, whatever promises more;
+                                                   when neither does, go to the stairs, where the monster is that guards them
+            nothing of this                        what the agent does, but it does not zap at nothing
+        Everything uncertain comes from the learned model: what a zap does and from where, which squares are dangerous, where
+        a room may be. This player looks one turn ahead; the planner tries other first moves and lets it play on."""
+        s, asked, roots = self.s, self.s.mode != NO_PROMPT, self.first // 2
+        found = self.fetching & (~s.wand | self.stairs)
+        r = np.nonzero(self.aiming & asked & (s.command == 1))[0]            # the shot goes on
         if len(r):
-            step, there, stuck = follow(self.s, r, self.fields[self.place_map[r] - self.plain])
-            own[r] = np.where(there, PICKUP, np.where(stuck, own[r], step))
+            own[r] = np.where(s.mode[r] == DIRECTION, self._fight(r)[1], FIRE)
+        self.aiming &= asked
+        armed = free & s.wand & ~asked & ~found
+        r = np.nonzero(armed & (s.alive & self.seen).any(1))[0]
+        if len(r):
+            now, _, later, step = self._fight(r)
+            shoot, wait = r[(now >= later) & (now > 0.05)], now < later
+            own[shoot], self.aiming[shoot], own[r[wait]] = ZAP, True, step[wait]
+            armed[shoot] = armed[r[wait]] = False
+        # Walks: which of ways_to is followed (-1: none), the first of these reasons that holds.
+        way = self._next_place(free & self.searching & ~asked)
+        way[found] = self.first + self.mine[found]
+        way = np.where(free & ~s.wand & ~self.searching & ~found, self.root, way)
+        way = np.where(armed & ~self.searching & ~self.fetching, roots + self.root, way)
+        r = np.nonzero((way >= 0) & ~asked)[0]
+        if len(r):
+            r = r[self.ways_to[way[r], s.y[r], s.x[r]] < FAR]
+            step, there, stuck = follow(s, r, self.ways_to, way[r])
+            item = s.object_at(s.x[:, None], s.y[:, None])[r, 0]
+            own[r] = np.where(there & item, PICKUP, np.where(there | stuck, own[r], step))
+            armed[r[~there & ~stuck]] = False
+        r = np.nonzero(armed & (own == ZAP))[0]
+        if len(r):
+            own[r] = choose(np.where(np.arange(self.logits.shape[1]) == ZAP, -np.inf, self.logits[r]), self.visits[r, s.y[r], s.x[r]], self.rng)
         return own
+
+    @torch.inference_mode()
+    def _fight(self, r):
+        """Armed players r with a monster in view: zap from here, or make one step to a better square first? Returns how good
+        the best zap from here is, its direction, how good the best zap after one step is, and that step. One turn is looked
+        ahead: every monster comes one square closer meanwhile; what a zap does and how dangerous a square is, the model says."""
+        s, n, places = self.s, len(r), np.concatenate([[(0, 0)], MOVES])
+        chance = lambda network, x: torch.sigmoid(network(torch.from_numpy(x))[:, 0]).numpy()
+        around = s.take(np.repeat(r, 9))                                      # the player on each of the nine squares
+        around.x, around.y = around.x + np.tile(places[:, 0], n), around.y + np.tile(places[:, 1], n)
+        here = around.x[:, None], around.y[:, None]
+        stays = np.tile(np.arange(9) == 0, n)
+        possible = stays | (around.ground(*here)[:, 0] == FLOOR) & ~around.monster_at(*here)[:, 0]
+        near = nearness(around, around.x, around.y)
+        harm = self.model.harm(torch.from_numpy(harm_inputs(around.hp, near, np.ones(9 * n, bool)))).softmax(1)[:, 0].numpy()
+        x, y = around.mx + np.sign(here[0] - around.mx), around.my + np.sign(here[1] - around.my)
+        stands = stays[:, None] | (around.ground(x, y) != FLOOR) | (x == here[0]) & (y == here[1])
+        x, y = np.where(stands, around.mx, x), np.where(stands, around.my, y)
+        dx, dy = x - here[0], y - here[1]
+        far = np.maximum(np.abs(dx), np.abs(dy))
+        line = (dx == 0) | (dy == 0) | (np.abs(dx) == np.abs(dy))
+        i, m = np.nonzero(around.alive & np.repeat(self.seen[r], 9, 0) & line & (far > 0) & (far <= REACH) & possible[:, None])
+        value, best = np.zeros(9 * n), np.zeros(9 * n, int)
+        if len(i):
+            shot = around.take(i)
+            direction = (MOVES[None] == np.sign(np.stack([dx[i, m], dy[i, m]], 1))[:, None]).all(-1).argmax(1)
+            way, step = free_way(shot, direction)
+            diagonal = (step != 0).all(-1)
+            kill = chance(self.model.ray, ray_input(far[i, m], np.zeros(len(i), int), way, diagonal))
+            survive = 1 - chance(self.model.bounce, bounce_inputs(shot, direction, far[i, m]))
+            # Where a kill can win the game, one that is less likely to count is worth less; elsewhere all kills are the same.
+            wins, top = chance(self.model.goal, kill_inputs(shot, shot.alive.sum(1) > 1, far[i, m], way)), np.zeros(n)
+            np.maximum.at(top, i // 9, wins)
+            prize = np.where(top[i // 9] > 0.3, wins / np.maximum(top[i // 9], 1e-9), 1)
+            # Somebody who is still far away after a miss can be shot at again, but the wand holds only a few charges.
+            worth = ~shot.empty * survive * (kill * prize + (1 - kill) * MISS * (far[i, m] > 2))
+            order = np.argsort(worth, kind='stable')                          # the best one is written last
+            value[i[order]], best[i[order]] = worth[order], direction[order]
+        value = (value * np.where(stays, 1, 1 - harm)).reshape(n, 9)
+        return value[:, 0], best[::9], value[:, 1:].max(1), value[:, 1:].argmax(1)
+
+    def _next_place(self, which):
+        """[n] the way (of ways_to) to the next place where the hidden thing may be, in the best order (Guesses.order); or -1."""
+        s, r, out = self.s, np.nonzero(which)[0], np.full(self.n, -1)
+        if not len(r):
+            return out
+        k, every = np.arange(len(r)), self.guess[r][:, None] + np.arange(self.checked.shape[1])
+        way, door, root = self.fields[every, s.y[r][:, None], s.x[r][:, None]], self.door[every], self.root[r][:, None]
+        left = ~self.checked[r] & (way < FAR)
+        behind = door[:, :, None] == np.arange(ENTRIES)                                       # [rows, guesses, entries]
+        count = (behind & left[:, :, None]).sum(1)
+        bits = 1 << np.arange(ENTRIES)
+        rest = self.worths[root, (((count > 0) @ bits)[:, None]) & ~bits, np.arange(ENTRIES)]
+        worth = self.mass[root[:, 0]] * count / np.maximum(1, behind.sum(1)) + rest           # look behind entry j first
+        worth = np.where(door >= 0, worth[k[:, None], door], 1e-3)
+        value = np.where(left, PATIENCE ** (np.maximum(way - self.behind[every], 0) + 1.) * worth, 0.)
+        goal = value.argmax(1)
+        some = left.any(1)
+        out[r[some]] = self.first + every[k, goal][some]
+        return out
 
     def _come_closer(self, r, m, nx, ny):
         """Moves of monsters that the player does not see; nx, ny: what the monster network says, used without a known way."""
         s = self.s
         squares = (self.rng.random((self.sets, MAX_MONSTERS))[self.dice[r], m][:, None] > self.pace[s.still[r, m]]).sum(1)
-        for i in np.unique(self.known_map[r]):
+        for i in np.unique(s.map[r]):
             if i not in self.ways:
                 self.ways[i] = Ways(s.terrain[i])
-            ways, k = self.ways[i], np.nonzero(self.known_map[r] == i)[0]
+            ways, k = self.ways[i], np.nonzero(s.map[r] == i)[0]
             known = ways.steps[ways.index[s.my[r[k], m[k]], s.mx[r[k], m[k]]], ways.index[s.y[r[k]], s.x[r[k]]]] < NO_WAY
             k = k[known]
             nx[k], ny[k] = approach(ways, s.mx[r[k], m[k]], s.my[r[k], m[k]], s.x[r[k]], s.y[r[k]], squares[k], self.rng)
@@ -875,7 +1139,7 @@ class GameRecord:
         self.scenes = [Scenes.of_screen(env.raw, env.memory, self.tracker)]
         self.steps = []
         self.before = self._numbers(env)
-        self.dark, self.looked, self.found = ([], []), np.zeros((H, W), bool), [None, None]   # by THINGS
+        self.dark, self.looked = [], np.zeros((H, W), bool)
         self._note_dark()
 
     @staticmethod
@@ -885,34 +1149,25 @@ class GameRecord:
                     visited=len(env.visited))
 
     def _note_dark(self):
-        """Until the wand (the stairs) comes into view: keep what was known of the map whenever that changes."""
+        """Keep what was known of the map whenever it grows, and which squares have been looked at."""
         s = self.scenes[-1]
-        looking = [not s.wand[0], True]
-        for what, there, xs, ys in ((WAND, s.present & s.is_wand, s.ox, s.oy), (STAIRS, s.exits, s.ex, s.ey)):
-            places = np.nonzero(there[0])[0]
-            if self.found[what] is None and len(places):
-                self.found[what] = int(xs[0, places[0]]), int(ys[0, places[0]]), s.terrain[0]
-            looking[what] &= self.found[what] is None
-        if any(looking):
-            look_around(self.looked, s)
-        for what in THINGS:
-            dark = self.dark[what]
-            if looking[what] and (not dark or not np.array_equal(dark[-1][0], s.terrain[0])):
-                dark.append((s.terrain[0], self.looked.copy()))
+        look_around(self.looked, s)
+        if not self.dark or not np.array_equal(self.dark[-1][0], s.terrain[0]):
+            self.dark.append((s.terrain[0], self.looked.copy()))
 
-    def _places(self):
-        """What was known ([n, 2, 21, 79]: map, squares looked at) and the unseen place closest to the thing: [n, 3] x, y, what."""
-        known, answers = [], []
-        for what in THINGS:
-            if self.found[what] is not None:
-                way = steps_to(self.found[what][2], self.found[what][:2])
-                for terrain, looked in self.dark[what]:
-                    places = Places(terrain, looked)
-                    steps = way[places.y, places.x]
-                    if len(places) and steps.min() < FAR:
-                        known.append(np.stack([terrain, looked]))
-                        answers.append((places.x[steps.argmin()], places.y[steps.argmin()], what))
-        return np.array(known, np.int8).reshape(-1, 2, H, W), np.array(answers, int).reshape(-1, 3)
+    def _places(self, moments=4, most=150):
+        """Unseen squares at a few moments of the game: (inputs, did they turn out to be floor?). Those never seen are left out."""
+        rng, last = np.random.default_rng(len(self.steps)), self.scenes[-1].terrain[0]
+        inputs, answers = [np.zeros((0, PLACE_INPUTS), np.float32)], [np.zeros(0, bool)]
+        for i in rng.permutation(len(self.dark) - 1)[:moments]:
+            places = Places(*self.dark[i])
+            now, looked = last[places.y, places.x], self.looked[places.y, places.x]
+            known = (now != UNKNOWN) | looked
+            inputs.append(places.inputs(rng.choice([-1, 1], 2))[known])
+            answers.append(now[known] == FLOOR)
+        inputs, answers = np.concatenate(inputs), np.concatenate(answers)
+        some = rng.permutation(len(answers))[:most]
+        return inputs[some], answers[some]
 
     def add(self, env, action, reward, done, info):
         """The step the environment has just made."""
@@ -960,15 +1215,16 @@ class GameRecord:
         out['harm'] = (harm_inputs(s.hp, near, time)[~zapped & ~won], hp_bin(hp)[~zapped & ~won])
         # Zaps: who was hit, and did the ray come back? Not asked when a monster next to us may be the killer.
         clear = zapped & (near[:, :2].sum(1) == 0)
-        out['bounce'] = (bounce_inputs(s, action)[clear], died[clear])
         which, x = ray_inputs(s, action)
+        far = first_in_line(which, x, n)
+        out['bounce'] = (bounce_inputs(s, action, far)[clear], died[clear])
         others = s.alive.sum(1) > 1
         use = (zapped & kept | slain & ~others)[which[:, 0]]
         gone = np.array([slain[r] or kills[r] and (int(s.mx[r, m]), int(s.my[r, m])) not in self.steps[r]['match']
                          for r, m in which[use]], bool)
         out['ray'] = (x[use], gone)
         kill = zapped & (kept & kills | slain)
-        out['goal'] = (kill_inputs(s, others)[kill], slain[kill])
+        out['goal'] = (kill_inputs(s, others, far, free_way(s, action)[0])[kill], slain[kill])
         # Where every monster went that was in view before and after.
         which, x, offsets = monster_inputs(s, x2, y2)
         rows, squares = [], []
@@ -1013,6 +1269,9 @@ def fit(network, inputs, answers, loss, steps, rng, batch=1024, lr=2e-3):
         value.backward()
         optimizer.step()
         recent = (recent + [float(value.detach())])[-50:]
+    with torch.no_grad():   # nothing is known about inputs that never occurred: they must not count, by chance they would
+        first, x = (network[0], x) if isinstance(network, nn.Sequential) else (network.score[0], network.squares(x[:20000])[1])
+        first.weight[:, ~(x != 0).any(0)] = 0
     return float(np.mean(recent))
 
 
@@ -1030,29 +1289,7 @@ def yes_no_loss(out, y):
 
 
 LOSSES = dict(player=player_loss, monster=class_loss, ray=yes_no_loss, bounce=yes_no_loss, goal=yes_no_loss, harm=class_loss,
-              message=class_loss)
-
-
-def learn_places(network, known, answers, steps, rng, batch=16, lr=2e-3):
-    """Which of the unseen places of a map leads to the wand (the stairs): a choice between the places of that map."""
-    pick = rng.permutation(len(known))[:4000]
-    places = [Places(m[0], m[1] > 0) for m in known[pick]]
-    right = [int(np.nonzero((p.x == x) & (p.y == y))[0][0]) for p, (x, y, _) in zip(places, answers[pick])]
-    what = answers[pick, 2]
-    optimizer = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=1e-2)
-    recent = []
-    for step in range(steps):
-        for group in optimizer.param_groups:
-            group['lr'] = lr * max(0.02, 1 - step / steps)
-        chosen = rng.integers(len(places), size=batch)
-        x = np.concatenate([places[i].inputs(what[i], rng.choice([-1, 1], 2)) for i in chosen])
-        parts = network(torch.from_numpy(x))[:, 0].split([len(places[i]) for i in chosen])
-        loss = sum(part.logsumexp(0) - part[right[i]] for i, part in zip(chosen, parts)) / batch
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-        recent = (recent + [float(loss.detach())])[-50:]
-    return float(np.mean(recent))
+              message=class_loss, place=yes_no_loss)
 
 
 def learn(lessons, seed=0, steps=6000, hidden=64):
@@ -1067,17 +1304,19 @@ def learn(lessons, seed=0, steps=6000, hidden=64):
     model = ScreenModel([example.get(k, '') for k in common], hidden)
     index = {k: i for i, k in enumerate(common)}
     data = {**lessons, 'message': (lessons['message'][0], np.array([index.get(k, 0) for k in keys]))}
-    losses = {}
-    for name, loss in LOSSES.items():
-        x, y = data[name]
-        if len(x):   # e.g. no zap was ever seen
-            losses[name] = round(fit(getattr(model, name), x, y, loss, steps, rng), 4)
-    if len(data['place'][0]):
-        losses['place'] = round(learn_places(model.place, *data['place'], steps // 4, rng), 4)
     still, squares = data['monster'][0][:, -STILL:].argmax(1), np.abs(PATCH[data['monster'][1]]).max(1)
     pace = np.ones((STILL, 3))
     np.add.at(pace, (still, squares), 1)
     model.pace.copy_(torch.from_numpy(pace / pace.sum(1, keepdims=True)))
+    entered = ground_of(data['monster'][0])[np.arange(len(squares)), data['monster'][1]][squares > 0]
+    model.monster.enters.copy_(torch.from_numpy(np.bincount(entered, minlength=4) / max(1, len(entered))))
+    losses = {}
+    for name, loss in LOSSES.items():
+        x, y = data[name]
+        if len(x):   # e.g. no zap was ever seen
+            # The monster network sees up to 25 squares per example: slower, but there is less to learn.
+            short = dict(steps=min(steps, 3000), batch=512) if name == 'monster' else dict(steps=steps)
+            losses[name] = round(fit(getattr(model, name), x, y, loss, rng=rng, **short), 4)
     events, reward = data['worth'][0].astype(np.float32), data['worth'][1]
     model.worth.copy_(torch.from_numpy(np.linalg.lstsq(events, reward, rcond=None)[0].astype(np.float32)))
     return model.eval(), losses
@@ -1099,7 +1338,7 @@ def check(model, lessons):
         out['monster_right_square'] = float(np.mean(z.argmax(1).numpy() == y))
         out['monster_chance_of_true_square'] = float(z.softmax(1)[torch.arange(len(y)), torch.from_numpy(y)].mean())
         out['monster_stays'] = float(np.mean(y == len(PATCH) // 2))
-    for name in ('ray', 'bounce', 'goal'):
+    for name in ('ray', 'bounce', 'goal', 'place'):
         if len(lessons[name][0]):
             z, y = run(name)[:, 0], np.asarray(lessons[name][1])
             out[name] = float(np.mean((z > 0) == y))
@@ -1110,13 +1349,6 @@ def check(model, lessons):
                    hit_points=float(np.mean(z.argmax(1) == y)))
     if len(lessons['message'][0]):
         out['message'] = float(np.mean(run('message').argmax(1) == [index.get(message_key(m), 0) for m in lessons['message'][1]]))
-    rows = []
-    for (terrain, looked), answer in zip(*lessons['place']):
-        places = Places(terrain, looked > 0)
-        right = (places.x == answer[0]) & (places.y == answer[1])
-        rows.append((model.place_chance(places, answer[2])[right][0], 1 / len(places)))
-    if rows:   # the chance given to the right place, and what it would be with even chances
-        out['place'], out['place_even'] = map(float, np.mean(rows, 0))
     events, reward = lessons['worth']
     out['reward_error'] = float(np.abs(events @ model.worth.numpy() - reward).mean())
     return {k: round(v, 4) for k, v in out.items()} | dict(steps=len(events))
@@ -1132,11 +1364,18 @@ def merge(parts):
         elif pairs:
             out[name] = tuple(np.concatenate(column) for column in zip(*pairs))
         else:
-            size = dict(ray=RAY_INPUTS, bounce=BOUNCE_INPUTS, monster=MONSTER_INPUTS, goal=KILL_INPUTS).get(name, 1)
+            size = dict(ray=RAY_INPUTS, bounce=BOUNCE_INPUTS, monster=MONSTER_INPUTS, goal=KILL_INPUTS, place=PLACE_INPUTS).get(name, 1)
             out[name] = (np.zeros((0, size), np.float32), np.zeros(0, int))
-    if not len(out['place'][0]):
-        out['place'] = np.zeros((0, 2, H, W), np.uint8), np.zeros((0, 3), int)
     return out
+
+
+def some_direction(s, rng):
+    """Of the only situation in s: mostly a direction in which there is a monster, sometimes any."""
+    step = np.stack([s.mx[0] - s.x[0], s.my[0] - s.y[0]], 1)[s.alive[0]]
+    step = step[(step == 0).any(1) | (np.abs(step[:, 0]) == np.abs(step[:, 1]))]
+    if len(step) and rng.random() < 0.8:
+        return int((MOVES == np.sign(step[rng.integers(len(step))])).all(1).argmax())
+    return int(rng.integers(8))
 
 
 def collect(job):
@@ -1156,6 +1395,7 @@ def collect(job):
             envs[level] = AgentEnv(level, **options)
         env, policy = envs[level], policies[int(rng.integers(len(policies)))]
         noise = rng.choice([0, 0.05, 0.3])   # some games with random inputs: the model must know what mistakes do
+        shooting, zap = rng.choice([0, 0, 0.3]), []   # some with zaps from anywhere, not only from where the agent likes to shoot
         obs, done = env.reset(int(rng.integers(100_000_000))), False
         state, record = policy.initial_state(1), GameRecord(env)
         while not done:
@@ -1163,6 +1403,11 @@ def collect(job):
                 logits, _, state = policy.step(torch.from_numpy(obs)[None], state)
             chance = logits[0].double().softmax(0).numpy()
             action = int(rng.integers(len(chance)) if rng.random() < noise else rng.choice(len(chance), p=chance / chance.sum()))
+            s = record.scenes[-1]
+            if s.mode[0] == NO_PROMPT:
+                zap = [ZAP, FIRE, some_direction(s, rng)] if s.wand[0] and rng.random() < shooting else []
+            if zap:
+                action = zap.pop(0)
             obs, reward, done, info = env.step(action)
             record.add(env, action, reward, done, info)
         lessons = record.lessons()

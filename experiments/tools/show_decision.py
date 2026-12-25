@@ -21,10 +21,10 @@ from wand_agent.screen_model import FLOOR, UNKNOWN, WALL, WATER
 
 KEYS = {'en': ('up', 'right', 'down', 'left', 'up right', 'down right', 'down left', 'up left'),
         'pl': ('w górę', 'w prawo', 'w dół', 'w lewo', 'w górę w prawo', 'w dół w prawo', 'w dół w lewo', 'w górę w lewo')}
-WORDS = {'en': dict(alone='as the agent', wand='to the wand', stairs='to the stairs', square='to square {}', step='step {}', zap='zap {}',
+WORDS = {'en': dict(alone='as the agent', rules='by the rules', wand='to the wand', stairs='to the stairs', square='to square {}', step='step {}', zap='zap {}',
                     lives='alive after {} steps: {:.0f}%', score='mean score of the imagined games', plans='all plans',
                     signs=('player', 'wand', 'minotaur', 'stairs', 'imagined way of the minotaur')),
-         'pl': dict(alone='tak jak agent', wand='do różdżki', stairs='do schodów', square='na pole {}', step='krok {}', zap='strzał {}',
+         'pl': dict(alone='tak jak agent', rules='według reguł', wand='do różdżki', stairs='do schodów', square='na pole {}', step='krok {}', zap='strzał {}',
                     lives='żyje po {} krokach: {:.0f}%', score='średni wynik wyobrażonych gier', plans='wszystkie plany',
                     signs=('gracz', 'różdżka', 'minotaur', 'schody', 'wyobrażona droga minotaura'))}
 
@@ -33,6 +33,8 @@ def describe(plan, scene, lang):
     words = WORDS[lang]
     if plan.kind == planning.AGENT:
         return words['alone']
+    if plan.kind == planning.RULES:
+        return words['rules']
     if plan.kind == planning.STEP:
         return words['step'].format(KEYS[lang][plan.key])
     if plan.kind == planning.SHOT:

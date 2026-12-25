@@ -10,7 +10,7 @@ import torch
 
 from wand_agent.agents import load_agent
 from wand_agent.muzero import (DEFAULTS, Fast, Lessons, MuZeroAgent, MuZeroNet, completed, draw, load, losses, save, search,
-                               teach_model, train, visit_plan)
+                               step, teach_model, train, visit_plan)
 from wand_agent.ppo import DEFAULTS as TASK
 from wand_agent.ppo import ActorCritic, make_envs
 
@@ -57,6 +57,13 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(policy[0].argmax(), 1)   # staying first also reaches the prize, only later
         self.assertLess(policy[0, 0], 0.1)
         self.assertGreater(value[0], value[1])
+
+    def test_the_search_changes_the_policy_only_within_the_limit(self):
+        free, bound = (self.look([3, 1], 60, trust=1.0, limit=limit) for limit in (0.0, 0.5))
+        np.testing.assert_array_equal(free[0], bound[0])                      # the same input is best
+        self.assertGreater((free[1].max(1) / free[1].min(1)).min(), 100)
+        self.assertTrue((bound[1].max(1) / bound[1].min(1) <= np.exp(1.0) + 1e-9).all())
+        self.assertEqual(bound[1][0].argmax(), 1)
 
     def test_no_simulations_returns_the_policy(self):
         logits = np.log([[0.2, 0.5, 0.3]])
@@ -186,6 +193,30 @@ class LearningTests(unittest.TestCase):
         self.assertLess(float(chances[1][1]), 0.23)
         self.assertLess(float(chances[1][2]), 0.35)   # clipped: one batch moves the policy only so far
 
+    def test_the_model_can_learn_without_changing_the_agent(self):
+        steps, n, t = 16, 8, torch.from_numpy
+        rng = np.random.default_rng(0)
+        roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=torch.zeros(steps, n, dtype=torch.bool),
+                    actions=t(rng.integers(4, size=(steps, n))), ends=torch.zeros(steps, n, dtype=torch.bool),
+                    policy=torch.full((steps, n, 4), 0.25), returns=t(rng.normal(size=(steps, n)).astype(np.float32)),
+                    advantages=torch.zeros(steps, n), state=(torch.zeros(n, 8), torch.zeros(n, 8)))
+        agents, models = {}, {}
+        for shared in (0, 1):
+            for reward in (0., 3.):   # only the model learns from the rewards
+                net, c = small_net(), dict(unroll=4, unroll_share=1.0, rng=np.random.default_rng(1), gradient=0, imitate=1.0, shared=shared, max_grad_norm=0.5)
+                optimizer = torch.optim.SGD(net.parameters(), 0.1)
+                batch = draw([{**roll, 'rewards': torch.full((steps, n), reward)}], n, np.random.default_rng(2))
+                for _ in range(3):   # the reward layer starts at zero: at first it sends nothing back
+                    step(net, optimizer, losses(net, batch, c), c)
+                agents[shared, reward] = torch.cat([p.detach().ravel() for p in net.agent.parameters()])
+                models[shared, reward] = torch.cat([p.detach().ravel() for p in net.model_parameters()])
+        self.assertTrue(torch.equal(agents[0, 0.], agents[0, 3.]))
+        self.assertFalse(torch.equal(agents[1, 0.], agents[1, 3.]))
+        self.assertFalse(torch.equal(models[0, 0.], models[0, 3.]))
+        start = small_net()
+        self.assertFalse(torch.equal(agents[0, 0.], torch.cat([p.detach().ravel() for p in start.agent.parameters()])))   # it learns its value
+        self.assertTrue(all(torch.isfinite(x).all() for x in (*agents.values(), *models.values())))
+
     def test_run_from_a_given_agent_teaches_the_model_first(self):
         with tempfile.TemporaryDirectory() as folder:
             c = {**TASK, **json.loads((ROOT / 'configs' / 'ppo-memory.json').read_text()), **DEFAULTS}
@@ -201,6 +232,7 @@ class LearningTests(unittest.TestCase):
             self.assertEqual(['reward' in r for r in rows], [False, True, True, True])
             self.assertEqual(['policy' in r for r in rows], [False, False, True, True])
             self.assertEqual(['gradient' in r for r in rows], [False, False, True, True])
+            self.assertAlmostEqual(rows[3]['learning_rate'], c['learning_rate'] * 0.25 * 2 / c['warmup'])   # rises, while the end of the run comes closer
             self.assertFalse(torch.equal(net.agent.actor.weight, given))
             first = load(Path(folder, f'step-{2 * batch:09d}.npz'))   # saved after the model has learned
             self.assertTrue(torch.equal(first.agent.actor.weight, given))

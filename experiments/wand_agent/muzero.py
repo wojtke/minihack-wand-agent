@@ -21,8 +21,10 @@ from recent games. Imagined and real steps are compared for `unroll` steps ahead
   features of the next screen   towards the features of the real one ("consistency", EfficientZero)
 With --gradient 1 the policy also learns from what really happened, by PPO's clipped policy gradient. This is the
 idea of Muesli (Hessel et al., 2021): the search compares inputs that were not played but is only as good as the
-model; the gradient knows the truth, but only about the input that was played. --simulations 0 --gradient 1 is the
-control: the same learning without any search.
+model; the gradient knows the truth, but only about the input that was played. From the same paper: --limit 1 lets
+the search change the policy by a factor of e at most, so that a wrong value of the model does little harm.
+--simulations 0 --imitate 0 --gradient 1 is the control: the same learning without any search, that is PPO.
+--shared 0: the losses of the model do not change the agent, whose features and memory the model uses.
 
 The games are split into two groups that take turns: one steps in other processes while the search
 works for the other. `copies` = parallel games per entry of `games`.
@@ -204,12 +206,12 @@ def completed(q, visits, prior, value):
     return np.where(tried, q, (value[:, None] + total * mean) / (total + 1))
 
 
-def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0, considered=8, trust=0.1):
+def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0, considered=8, trust=0.1, limit=0.0):
     """Gumbel MuZero search for B situations at once.
 
     model.imagine(e, h, c, action): the learned model. noise: 1 while training (tries different inputs),
     0 for play. trust: weight of Q against the policy; a difference of 1 in return outweighs a policy
-    ratio of about exp(50 * trust).
+    ratio of about exp(50 * trust). limit: if not 0, the search changes the logits of the policy by at most so much.
     Returns (input [B], improved policy [B, A], value of the situation [B]).
     """
     n, actions = logits.shape
@@ -232,7 +234,10 @@ def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0,
         """trust * Q (completed) and the visits of the inputs at each game's current node."""
         count = visits[g, node]
         q = completed(total[g, node] / np.maximum(count, 1), count, np.exp(prior[g, node]), values[g, node])
-        return trust * (50 + count.max(-1, keepdims=True)) * q, count, q
+        bonus = trust * (50 + count.max(-1, keepdims=True)) * q
+        if limit:   # measured from what the policy itself would get
+            bonus = np.clip(bonus - (np.exp(prior[g, node]) * bonus).sum(-1, keepdims=True), -limit, limit)
+        return bonus, count, q
 
     for i, wanted in enumerate(visit_plan(min(considered, actions), simulations)):
         node, live, path = np.zeros(n, int), np.ones(n, bool), []
@@ -270,8 +275,8 @@ class MuZeroAgent:
     """Agent interface (agents.py): searches before every input, without noise."""
     macro = False
 
-    def __init__(self, net, simulations=16, considered=8, trust=0.1, gamma=0.99):
-        self.fast, self.settings = Fast(net), dict(simulations=simulations, considered=considered, trust=trust, gamma=gamma)
+    def __init__(self, net, simulations=16, considered=8, trust=0.1, gamma=0.99, limit=0.0):
+        self.fast, self.settings = Fast(net), dict(simulations=simulations, considered=considered, trust=trust, gamma=gamma, limit=limit)
         self.on_item, self.text = layout(net.agent.meta['obs_dim'])
         self.memory = net.memory
         self.reset()
@@ -376,6 +381,28 @@ class Lessons:
                 torch.from_numpy(ends[ahead, column]), real(e, ahead + 1), logits.softmax(-1), values)
 
 
+def step(net, optimizer, out, c):
+    """One step of learning from the losses of a batch. The agent and the model are clipped apart: the gradient of the
+    model is much larger, and clipped together it would leave the agent almost no step."""
+    weights = {**WEIGHTS, 'policy': c['imitate'], 'gradient': c['gradient']}
+    own = sum(weights[name] * out[name] for name in ('policy', 'value', 'gradient') if name in out)
+    model = sum(weights[name] * value for name, value in out.items() if name not in ('policy', 'value', 'gradient'))
+    if not torch.isfinite(own + model):
+        raise RuntimeError('Nonfinite loss')
+    optimizer.zero_grad()
+    if c['shared']:
+        (own + model).backward()
+    else:
+        own.backward(retain_graph=True)
+        kept = [q.grad.clone() for q in net.agent.parameters()]
+        model.backward()
+        for q, grad in zip(net.agent.parameters(), kept):
+            q.grad = grad
+    for part in (net.agent.parameters(), net.model_parameters()):
+        nn.utils.clip_grad_norm_(part, c['max_grad_norm'])
+    optimizer.step()
+
+
 def teach_model(net, lessons, updates, c, rng, batch=512):
     """The model alone learns from the lessons; the agent stays as it is. Returns losses on games it has not learned from."""
     optimizer = torch.optim.Adam(net.model_parameters(), lr=1e-3, eps=1e-5)
@@ -398,7 +425,7 @@ def teach_model(net, lessons, updates, c, rng, batch=512):
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
                 num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
-                gradient=0.0, max_grad_norm=1.0, save_every=500_000, log_every=10, keep_lessons=0)
+                gradient=0.0, imitate=1.0, limit=0.0, shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000, log_every=10, keep_lessons=0)
 
 
 def main():
@@ -487,7 +514,7 @@ def train(c, out, agent=None):
     mix_levels = [level for level in LEVELS if level in games] if c['adaptive_levels'] else None
     window, replay = defaultdict(lambda: deque(maxlen=100)), deque(maxlen=c['replay'])
     batch_size = n * steps
-    iterations = max(1, c['steps'] // batch_size)
+    iterations, learned = max(1, c['steps'] // batch_size), 0
     settings = {**c, 'rng': rng}
     global_step, status, started, spent = 0, 'failed', time.monotonic(), dict(search=0.0, game=0.0, learning=0.0)
     lessons = Lessons()
@@ -513,8 +540,11 @@ def train(c, out, agent=None):
             for iteration in range(1, iterations + 1):
                 model_only = global_step < c['model_steps']
                 careless = rng.choice([0, 0.05, 0.3], size=n) if model_only else np.zeros(n)   # share of random inputs per game
+                # The rates rise during the first `warmup` iterations of learning: the first steps of a new Adam are as large as
+                # they can be whatever the gradient is, and a trained agent loses much of what it knows by them.
+                learned += not model_only
                 for group, rate in zip(optimizer.param_groups, rates):
-                    group['lr'] = rate * max(0.05, 1 - (iteration - 1) / iterations)
+                    group['lr'] = rate * max(0.05, 1 - (iteration - 1) / iterations) * min(1, learned / max(1, c['warmup']))
                 roll = dict(obs=np.zeros((steps, n, envs.obs_dim), np.float32), first=np.zeros((steps, n), bool),
                             actions=np.zeros((steps, n), np.int64), rewards=np.zeros((steps, n), np.float32),
                             ends=np.zeros((steps, n), bool), policy=np.zeros((steps, n, envs.n_actions), np.float32),
@@ -529,7 +559,7 @@ def train(c, out, agent=None):
                         state, logits, value = fast.observe(g.obs, g.h, g.m)
                         # The first real steps only teach the model: the given agent plays as it is.
                         action, policy, _ = search(fast, state, logits, value, 0 if model_only else c['simulations'], rng, gamma,
-                                                   1.0, c['considered'], c['trust'])
+                                                   1.0, c['considered'], c['trust'], c['limit'])
                         changed += int((policy.argmax(1) != logits.argmax(1)).sum())
                         action = np.where(rng.random(g.n) < careless[g.columns], rng.integers(envs.n_actions, size=g.n), action)
                         for name, value_ in (('obs', g.obs), ('first', g.first), ('actions', action), ('policy', policy), ('values', value)):
@@ -562,13 +592,7 @@ def train(c, out, agent=None):
                     lessons = None
                 for _ in range(0 if model_only else c['updates']):
                     out_losses = losses(net, draw(replay, c['columns'], rng), settings)
-                    loss = sum({**WEIGHTS, 'gradient': c['gradient']}[name] * value for name, value in out_losses.items())
-                    optimizer.zero_grad()
-                    loss.backward()
-                    if not torch.isfinite(loss):
-                        raise RuntimeError('Nonfinite loss')
-                    nn.utils.clip_grad_norm_(net.parameters(), c['max_grad_norm'])
-                    optimizer.step()
+                    step(net, optimizer, out_losses, c)
                     for name, value in out_losses.items():
                         stats[name].append(float(value.detach()))
                 fast.refresh()
@@ -576,7 +600,7 @@ def train(c, out, agent=None):
 
                 seconds = time.monotonic() - started
                 row = dict(iteration=iteration, global_step=global_step, seconds=round(seconds, 1), sps=round(global_step / seconds),
-                           model_only=model_only, search_changes=round(changed / batch_size, 3),
+                           learning_rate=optimizer.param_groups[0]['lr'], model_only=model_only, search_changes=round(changed / batch_size, 3),
                            **{k: round(float(np.mean(v)), 5) for k, v in stats.items()})
                 metrics.write(json.dumps(row) + '\n')
                 if iteration % c['log_every'] == 0 or iteration == iterations:

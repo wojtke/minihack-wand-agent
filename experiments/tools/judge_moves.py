@@ -67,7 +67,7 @@ def real(player, policy, rewards, copies, horizon, rng, parallel):
 def dreamed(source, policy, root, copies, horizon, rng):
     rows, dice = np.repeat(np.arange(INPUTS), copies), np.tile(np.arange(copies), INPUTS)
     game = Dream(source, policy, [root], np.zeros(len(rows), int), rng, dice)
-    return imagine(game, [Plan(STEP, key=a) for a in range(INPUTS)], rows, horizon, 0.99, rng).reshape(INPUTS, copies).mean(1)
+    return imagine(game, [Plan(STEP, key=a) for a in range(INPUTS)], rows, horizon, 0.99, rng, rules=False).reshape(INPUTS, copies).mean(1)
 
 
 def latent(fast, state, steps):

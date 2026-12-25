@@ -1,6 +1,6 @@
 """Run a list of long jobs in the background while the computer stays usable.
 
-    caffeinate -is python tools/polite_queue.py runs/queue.json
+    caffeinate -s python tools/polite_queue.py runs/queue.json
     python tools/polite_queue.py runs/queue.json --status
 
 queue.json (read again before every start, so jobs can be added, reordered or removed while it runs):

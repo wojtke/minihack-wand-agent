@@ -105,7 +105,7 @@ def load_agent(spec, seed=0, sample=False):
     if spec.startswith('search:'):
         from .muzero import MuZeroAgent, load
         settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(','))
-        kinds = dict(simulations=int, considered=int, trust=float)
+        kinds = dict(simulations=int, considered=int, trust=float, limit=float)
         return MuZeroAgent(load(settings.pop('model')), **{k: kinds[k](v) for k, v in settings.items()})
     path = Path(spec)
     with np.load(path, allow_pickle=False) as data:

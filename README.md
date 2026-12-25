@@ -68,7 +68,7 @@ Use a separate run directory per method/config/seed and retain the git revision 
 ```sh
 python -m wand_agent.map_pool --maps 20000 --workers 4 --out runs/map-pool   # once, ~10 min, 240 MB
 python -m wand_agent.ppo --config configs/ppo-text-lstm-maps-sil.json --map-pool runs/map-pool --env-workers 4 --out runs/maps-s1
-caffeinate -is python tools/polite_queue.py runs/queue.json                  # format: see the file's header
+caffeinate -s python tools/polite_queue.py runs/queue.json                  # format: see the file's header
 ```
 
 ## Look ahead: planning, MuZero and learning from the planner

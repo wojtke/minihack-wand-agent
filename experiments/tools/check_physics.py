@@ -41,20 +41,20 @@ def rules(model, lessons):
     chance = lambda z: np.exp(z - z.max(1, keepdims=True)) / np.exp(z - z.max(1, keepdims=True)).sum(1, keepdims=True)
     out = {}
     x, y = lessons['ray']
-    along, way, on = x[:, :REACH + 1].argmax(1), x[:, REACH + 1:2 * (REACH + 1)].argmax(1), x[:, 2 * (REACH + 1) + 3] > 0
+    along, way, on = x[:, :REACH + 1].sum(1) - 1, x[:, REACH + 1:2 * (REACH + 1)].sum(1) - 1, x[:, 2 * (REACH + 1) + 3] > 0   # at_least()
     clear = on & (along > 0) & (along <= way)           # a monster in the line of the ray, no wall between
     out['ray'] = group(along[clear], y[clear].astype(float), 1 / (1 + np.exp(-run('ray', x[clear])[:, 0])))
     for k, row in out['ray'].items():
         row['rule'] = round(ray_rule(k), 4)
     x, y = lessons['monster']
     awake = x[:, -STILL:].argmax(1) == 1                 # it has moved in the last turn
-    free = x[:, 4 * 25 + 3:4 * 25 + 13].any(1)           # and is more than 2 squares away, so that nothing stops it
+    free = x[:, 4 * 25 + 3] > 0                          # and is more than 2 squares away, so that nothing stops it
     keep = awake & free
     squares, z = np.abs(PATCH).max(1), chance(run('monster', x[keep]))
     out['pace'] = {int(k): dict(cases=int(keep.sum()), real=round(float((squares[y[keep]] == k).mean()), 4),
                                 model=round(float(z[:, squares == k].sum(1).mean()), 4), rule=PACE_RULE[k]) for k in range(3)}
     x, y = lessons['harm']
-    near, time = x[:, HP_BINS + 1:HP_BINS + 5].argmax(1), x[:, -1] > 0
+    near, time = x[:, HP_BINS + 1:HP_BINS + 5].sum(1) - 1, x[:, -1] > 0
     out['death'] = group(near[time], (y[time] == 0).astype(float), chance(run('harm', x[time]))[:, 0])
     return out
 
