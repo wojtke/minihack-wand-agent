@@ -52,6 +52,13 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(set(data['rows'][0]['values']), {'policy', 'screen model screen', 'latent mz, 1 step', 'latent mz, rollout', 'search mz, 4', 'real'})
         self.assertEqual(np.shape(data['rows'][0]['values']['real']), (11, 2))
 
+    def test_the_unit_of_a_judge_does_not_matter(self):
+        truth, rng = np.array([0.5, -1.0, 0.2, 0.2, 3.0, -0.4]), np.random.default_rng(0)
+        self.assertAlmostEqual(judge_moves.correlation(np.exp(5 * truth), truth), 1)      # chances and logits order the inputs alike
+        self.assertAlmostEqual(judge_moves.correlation(-truth ** 3, truth), -1)
+        self.assertEqual(judge_moves.correlation(np.zeros(6), truth), 0)                   # no opinion
+        np.testing.assert_array_equal(judge_moves.ranks(np.array([7., 1., 7., 3.])), [2.5, 0, 2.5, 1])
+
 
 if __name__ == '__main__':
     unittest.main()

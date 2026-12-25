@@ -674,7 +674,11 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(keys), 4)
         self.assertIn(b'wand', bytes(np.concatenate(env.raw['inv_strs'])))
         shot = Execution([Plan(SHOT, key=1)], np.zeros(1, int))
-        self.assertEqual([int(shot.actions(scene, np.array([0]))[0]) for _ in range(3)], [ZAP, FIRE, 1])
+        keys = []
+        for _ in range(3):   # on the real screens: it goes on only when the game asks which wand and in what direction
+            keys.append(int(shot.actions(Scenes.of_screen(env.raw, env.memory, tracker), np.array([0]))[0]))
+            env.step(keys[-1])
+        self.assertEqual(keys, [ZAP, FIRE, 1])
         self.assertFalse(shot.busy[0])
         env.close()
 

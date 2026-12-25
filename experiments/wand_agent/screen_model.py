@@ -90,6 +90,7 @@ class Tracker:
 
     def __init__(self):
         self.monsters = {}   # (x, y) -> turns without moving, None when it has just appeared
+        self.awake = set()   # (x, y) of those that have moved since they were seen first: one that stands still now is stuck, not asleep
         self.zaps, self.empty = 0, False
 
     def use(self, memory, mode, time_passed):
@@ -108,16 +109,18 @@ class Tracker:
             if distance <= 2 and old not in match and new not in used:
                 match[old] = new
                 used.add(new)
-        still = {}
+        still, awake = {}, set()
         for new in places:
             old = next((o for o, n in match.items() if n == new), None)
+            if old is not None and (old != new or old in self.awake):
+                awake.add(new)
             if old is None:
                 still[new] = None
             elif old != new:
                 still[new] = 0
             else:
                 still[new] = self.monsters[old] if not time_passed else (self.monsters[old] or 0) + 1
-        self.monsters = still
+        self.monsters, self.awake = still, awake
         return match
 
     def codes(self, places):
@@ -1000,7 +1003,8 @@ class Dream:
             armed[r[~there & ~stuck]] = False
         r = np.nonzero(armed & (own == ZAP))[0]
         if len(r):
-            own[r] = choose(np.where(np.arange(self.logits.shape[1]) == ZAP, -np.inf, self.logits[r]), self.visits[r, s.y[r], s.x[r]], self.rng)
+            keys = np.arange(self.logits.shape[1])   # nor does it throw the wand away
+            own[r] = choose(np.where((keys == ZAP) | (keys == FIRE), -np.inf, self.logits[r]), self.visits[r, s.y[r], s.x[r]], self.rng)
         return own
 
     @torch.inference_mode()
@@ -1429,7 +1433,7 @@ def main():
     p = argparse.ArgumentParser(description='Learn a model of the screen from games of trained agents')
     p.add_argument('--agent', nargs='+', type=Path, required=True, help='Checkpoints of one run; config.json must be next to them')
     p.add_argument('--levels', nargs='+', help='Default: the levels the agent was trained on')
-    p.add_argument('--steps', type=int, default=1_000_000)
+    p.add_argument('--steps', type=int, default=1_000_000, help='Moves to learn from; 0: save a model that has learned nothing')
     p.add_argument('--updates', type=int, default=20000, help='Gradient steps per network')
     p.add_argument('--workers', type=int, default=3)
     p.add_argument('--seed', type=int, default=0)
@@ -1441,6 +1445,11 @@ def main():
     config = {**DEFAULTS, **json.loads((a.agent[0].parent / 'config.json').read_text())}
     levels = a.levels or list(dict.fromkeys(config['games']))
     start = time.monotonic()
+    if not a.steps:   # what do the structure of the model and the rules of the planner achieve without any learning?
+        torch.manual_seed(a.seed)
+        ScreenModel(['']).save(a.out)
+        a.out.with_suffix('.json').write_text(json.dumps(dict(agent=[str(x) for x in a.agent], levels=levels, steps=0), indent=2) + '\n')
+        return
     jobs = [([str(x) for x in a.agent], config, levels, a.steps // a.workers, [a.seed, 7, i]) for i in range(a.workers)]
     with mp.get_context('spawn').Pool(a.workers) as pool:
         parts = pool.map(collect, jobs)

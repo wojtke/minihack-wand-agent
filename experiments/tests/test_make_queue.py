@@ -3,6 +3,7 @@
 import json
 import re
 import shlex
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +23,7 @@ class MakeQueueTests(unittest.TestCase):
 
     def make(self, *options):
         with mock.patch('sys.argv', ['make_queue', '--code', f'{self.folder}/a', '--planning-code', f'{self.folder}/b', '--runs', f'{self.folder}/runs',
-                                     '--plan', 'copies=4,horizon=30', '--out', f'{self.folder}/queue.json', *options]):
+                                     '--muzero', '--imitate 0.1', '--out', f'{self.folder}/queue.json', *options]):
             make_queue.main()
         return json.loads((self.folder / 'queue.json').read_text())
 
@@ -34,13 +35,14 @@ class MakeQueueTests(unittest.TestCase):
         for job in jobs:
             own = re.findall(r'--out (\S+)', job['command'][-1])
             cleaned = re.search(r'for f in (.*?); do', job['command'][-1])[1].split()
+            script = re.sub(r'for f in .*?; done', '', job['command'][-1])
             self.assertLessEqual(set(own), set(cleaned), job['name'])
             earlier = waits[job['name']] = set().union(*({a} | waits[a] for a in job.get('after', [])))
-            for path in re.findall(rf'{self.folder}/runs/[^\s",;]+', job['command'][-1]):
+            for path in re.findall(rf'{self.folder}/runs/[^\s",;]+', script):
                 path = path.removesuffix('/latest.npz')
                 if path not in own + cleaned and not path.endswith('map-pool'):
                     self.assertIn(made[path], earlier, f'{job["name"]} needs {path}')
-            for path in own:
+            for path in set(own + cleaned):   # a job may write a file into a folder that it moved aside before
                 self.assertNotIn(path, made)
                 made[path] = job['name']
                 if 'eval' in path or 'planning' in path or 'study' in path:
@@ -57,10 +59,29 @@ class MakeQueueTests(unittest.TestCase):
         for player in players:
             if player.startswith('plan:'):
                 parse(player)
-        self.assertTrue(any('horizon=30' in p for p in players))
+        for setting in 'solve=1', 'horizon=30', 'rules=0', 'sweeps=1', 'model=real', 'simulations=16':
+            self.assertTrue(any(setting in p for p in players), setting)
         self.assertIn('Arena:race=-2', levels)
         for level in levels:
             evaluate.level_name(level)
+
+    def test_a_part_of_the_jobs_can_go_to_another_computer(self):
+        jobs = self.make('--groups', 'maps', 'long', '--python', '/other/python')['jobs']
+        self.assertEqual([j['name'] for j in jobs], ['maps10-s1', 'maps100-s1', 'maps1000-s1', 'maps10-s2', 'maps100-s2', 'maps1000-s2', 'long-s1'])
+        self.assertTrue(all('/other/python -W ignore -m' in j['command'][-1] and '/Users/' not in j['command'][-1] for j in jobs))
+
+    def test_what_an_interrupted_job_left_behind_is_moved_aside(self):
+        """Not next to the results: there the tools that read all-s* would take it for one more training."""
+        queue = make_queue.Queue(self.folder / 'runs', self.folder, 'true')
+        out = self.folder / 'runs/generalization/all-s1'
+        out.mkdir(parents=True)
+        (out / 'latest.npz').write_text('half')
+        queue.add('all-s1', [f'mkdir {out}'], [out])
+        subprocess.run(queue.jobs[0]['command'], check=True)
+        self.assertEqual(list(out.iterdir()), [])
+        saved, = (self.folder / 'runs/aside').iterdir()
+        self.assertTrue(saved.name.startswith('all-s1-all-s1.'))
+        self.assertEqual((saved / 'latest.npz').read_text(), 'half')
 
     def test_jobs_in_progress_keep_their_command(self):
         first = self.make()

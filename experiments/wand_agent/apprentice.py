@@ -71,7 +71,7 @@ def play(job):
         guess = int(np.mean(length)) if length else 60
         begun[level] += guess
         obs = env.reset(int(rng.integers(100_000_000)))
-        return dict(level=level, guess=guess, obs=obs, player=Player(env, planner.policy.initial_state(1)),
+        return dict(level=level, guess=guess, obs=obs, player=Player(env, planner.policy.initial_state(1), rng.spawn(1)[0]),
                     watched=bool(rng.random() < watch), steps=[])
 
     games, done_moves = [start() for _ in range(planner.width)], 0
@@ -139,13 +139,14 @@ def losses(net, b):
     return policy, value, (own * (logits.argmax(-1) == b['said'])).sum(), own.sum()
 
 
-def learn(net, lessons, updates, rng, size=4096, learning_rate=3e-4, value_weight=0.5):
-    """Train net on the lessons; returns the report. A tenth of the games is held out to check on."""
-    order = rng.permutation(len(lessons))
-    held = set(order[:len(lessons) // 10].tolist())
-    parts = [defaultdict(list), defaultdict(list)]
-    for i, x in enumerate(lessons):
-        parts[i in held][x.level].append(x)
+def learn(net, lessons, updates, rng, size=4096, learning_rate=3e-4, value_weight=0.5, checks=10):
+    """Train net on the lessons; returns the report. A tenth of the games of every level is held out. The network that
+    does best on them is kept, not the last one: of some levels there are few, long games, which are soon known by heart."""
+    parts, count = [defaultdict(list), defaultdict(list)], defaultdict(int)
+    for i in rng.permutation(len(lessons)):
+        x = lessons[i]
+        parts[count[x.level] % 10 == 4][x.level].append(x)
+        count[x.level] += 1
 
     def test():
         if not parts[1]:
@@ -155,7 +156,8 @@ def learn(net, lessons, updates, rng, size=4096, learning_rate=3e-4, value_weigh
             rows = np.array([[float(v) for v in losses(net, b)] for _ in range(5) for b in batch(parts[1], size, check)])
         return dict(policy=rows[:, 0].sum() / 5, value=rows[:, 1].sum() / 5, like_the_planner=rows[:, 2].sum() / rows[:, 3].sum())
 
-    report = dict(before=test())
+    report = dict(before=test(), checks=[])
+    best, kept = report['before'].get('policy', np.inf), None
     optimizer = torch.optim.Adam(net.parameters(), learning_rate, eps=1e-5)
     net.train()
     for update in range(updates):
@@ -167,6 +169,13 @@ def learn(net, lessons, updates, rng, size=4096, learning_rate=3e-4, value_weigh
             (policy + value_weight * value).backward()
         clip_grad_norm_(net.parameters(), 0.5)
         optimizer.step()
+        if parts[1] and (update + 1) % max(1, updates // checks) == 0:
+            now = test()
+            report['checks'].append(dict(update=update + 1, **now))
+            if now['policy'] < best:
+                best, kept = now['policy'], {name: v.clone() for name, v in net.state_dict().items()}
+    if kept is not None:
+        net.load_state_dict(kept)
     net.eval()
     report['after'] = test()
     return report
@@ -197,7 +206,7 @@ def main():
     # The next user of the checkpoints (screen_model.py, a further round) finds the training settings next to them.
     (a.out / 'config.json').write_text(json.dumps({**config, 'apprentice': {k: str(v) for k, v in vars(a).items()}}, indent=2) + '\n')
     torch.set_num_threads(1)
-    agent, start = a.agent, time.monotonic()
+    agent, start, every = a.agent, time.monotonic(), []   # every: the lessons of all rounds, as in DAgger
     for number in range(1, a.rounds + 1):
         jobs = [(str(agent), str(a.model), config, levels, a.moves // a.workers, a.watch, settings, [a.seed, 11, number, i])
                 for i in range(a.workers)]
@@ -209,7 +218,8 @@ def main():
                    won={name: {l: [sum(x.won for x in lessons if x.level == l and x.watched == w), sum(x.level == l and x.watched == w for x in lessons)]
                                for l in levels} for name, w in (('planner', False), ('agent', True))})
         net = load_model(agent)
-        row.update(learn(net, lessons, a.updates, np.random.default_rng([a.seed, 12, number])), seconds=round(time.monotonic() - start))
+        every += lessons
+        row.update(learn(net, every, a.updates, np.random.default_rng([a.seed, 12, number])), seconds=round(time.monotonic() - start))
         agent = a.out / f'round-{number}.npz'
         save_model(net, agent)
         save_model(net, a.out / 'latest.npz')

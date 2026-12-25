@@ -9,7 +9,8 @@ screen_model.py have learned from the agent's own games: where the monster goes,
 whether the ray comes back, how dangerous it is close to the monster, and whether the kill itself wins.
 
 What is left out: with several monsters the chances against each of them are multiplied; a monster out of sight is
-averaged over the squares where it may be; squares that nobody has seen are walls; the wand never gets empty.
+averaged over the squares where it may be; squares that nobody has seen are walls, also for the monster; the wand never
+gets empty.
 """
 # // START GENAI — Claude, 25.12.2026
 from types import SimpleNamespace
@@ -21,11 +22,13 @@ from .screen_model import (FLOOR, MOVES, PATCH, REACH, STILL, UNKNOWN, WALL, H, 
                            monster_inputs, ray_input, turn)
 
 GAMMA = 0.998       # a win one turn later is worth so much less
-SWEEPS = 100        # at most so many turns are looked ahead ...
+SWEEPS = 100        # at most so many turns are looked ahead (more change nothing on our maps) ...
 CLOSE = 1e-3        # ... or until nothing changes by more than this
 SOME = 6            # a monster goes to one of its so many likeliest squares
 UNSEEN = 0.9        # the monster is dead, but the stairs have not been found: worth so much
 PRICE = 0.01        # a zap costs one of the few charges of the wand
+LITTLE = 0.05       # a zap that hits less often is a zap at nobody: not allowed, not even to let a turn pass
+MANY = 800          # squares: on a larger map the tables take too long
 
 TURNED = np.stack([turn(np.array([dx]), np.array([dy]), PATCH)[0] for swap in (0, 1) for dx, dy in
                    ([(2, 1), (2, -1), (-2, 1), (-2, -1)] if not swap else [(1, 2), (1, -2), (-1, 2), (-1, -2)])])   # [8, 25, 2]
@@ -105,16 +108,18 @@ class Physics:
 
 
 class Duel:
-    """Values of all situations on one map. exits, wand: (x, y) of what has been seen; wand: None when it is in hand already."""
+    """Values of all situations on one map. exits, wand: (x, y) of what has been seen; wand: None when it is in hand already.
+    more: is there anything left to look at? The stairs may be there. sweeps: turns looked ahead."""
 
-    def __init__(self, physics, terrain, ways, exits=(), wand=None):
-        self.physics, self.ways, n = physics, ways, len(ways.x)
+    def __init__(self, physics, terrain, ways, exits=(), wand=None, more=True, sweeps=SWEEPS):
+        self.physics, self.ways, self.sweeps, n = physics, ways, sweeps, len(ways.x)
         self.n, x, y = n, ways.x, ways.y
         self.next = np.stack([ways.index[np.clip(y + dy, 0, H - 1), np.clip(x + dx, 0, W - 1)] for dx, dy in MOVES], 1)      # [n, 8], n: blocked
         self.exits = np.array([i for i in (int(ways.index[b, a]) for a, b in exits) if i < n], int)
         self.wand = None if wand is None or ways.index[wand[1], wand[0]] == n else int(ways.index[wand[1], wand[0]])
         self.chance, goes = physics.habits.moves(terrain, ways)
-        self.goes = np.minimum(goes, n - 1) + n * np.arange(n)[:, None, None]                    # into a flat table [player, monster]
+        goes = np.where(goes < n, goes, np.arange(n)[:, None])                                   # not off the known map: it stays
+        self.goes = goes + n * np.arange(n)[:, None, None]                                       # into a flat table [player, monster]
         dx, dy = x - x[:, None], y - y[:, None]                                                  # [player, monster] from the player to the monster
         far = np.maximum(np.abs(dx), np.abs(dy))
         close = np.where(far <= 1, 0, np.where(far == 2, np.where(ways.steps[:n, :n] == 2, 1, 2), np.where(far == 3, 2, 3)))
@@ -134,14 +139,14 @@ class Duel:
         way, diagonal = np.take_along_axis(self.way, self.toward, 1), (self.toward >= 4).astype(int)
         far = np.minimum(far, REACH)
         self.hit = np.where(line, physics.hit[far, way, diagonal], 0).astype(np.float32)
-        self.safe = (1 - physics.back[way, diagonal]).astype(np.float32) * (1 - PRICE)
+        self.safe = ((1 - physics.back[way, diagonal]) * (1 - PRICE) * (self.hit > LITTLE)).astype(np.float32)   # 0: not allowed
         wins = physics.wins(terrain, len(exits) > 0)
         ends = wins[far, way] if wins.max() > 0.3 else 0.
         if len(self.exits):
             steps = ways.steps[:n, :][:, self.exits].min(1).astype(float)
             rest = np.where(steps < 255, GAMMA ** steps, UNSEEN * 0.5)
-        else:
-            rest = np.full(n, 0. if wins.max() > 0.3 else UNSEEN)
+        else:   # a level without stairs, where only the kill can win, or have they not been found?
+            rest = np.full(n, UNSEEN if more or wins.max() <= 0.3 else 0.)
         self.rest = rest.astype(np.float32)                                                      # after the kill
         self.killed = (self.hit * (ends + (1 - ends) * rest[:, None])).astype(np.float32)        # [player, monster] a zap kills and the game is won later
         self.armed = self._solve()
@@ -159,7 +164,7 @@ class Duel:
         """[player, monster] values with the wand in hand (take=None), or without it (take: the value of picking it up)."""
         value = np.zeros((self.n, self.n), np.float32)
         value[self.exits] = 1
-        for _ in range(SWEEPS):
+        for _ in range(self.sweeps):
             after = self._after(value)
             new = after[self.next].max(1)
             if take is None:
@@ -186,7 +191,7 @@ class Duel:
         take = None if armed or self.wand is None else self.sleeping(monster, True)[self.wand]
         wakes, value, m = self.physics.wakes, np.zeros(self.n + 1, np.float32), monster
         value[self.exits] = 1
-        for _ in range(2 * SWEEPS):
+        for _ in range(2 * self.sweeps):
             after = (1 - wakes) * value + wakes * awake
             after[monster] = after[self.n] = 0
             new = np.append(after[self.next].max(1), 0)
@@ -219,6 +224,16 @@ class Duel:
                 armed_after = (1 - asleep) * armed_after + asleep * self.sleeping(monster, True)[player]
             out[16] = armed_after
         return out, hit
+
+    def alone(self, player, armed):
+        """[17] what the same moves are worth when there is no monster"""
+        rest, square = np.append(self.rest, 0), np.append(self.next[player], [player] * 9)
+        if armed or self.wand is None:
+            return rest[square]
+        steps = np.append(self.ways.steps[:self.n, self.wand], 255).astype(float)
+        out = np.where(steps < 255, GAMMA ** steps, 0)[square] * rest[self.wand]
+        out[16] = rest[player]
+        return out
 
     def shots(self, player):
         """[8] the chance to survive one's own ray when it is fired at a monster, less the price of a zap"""

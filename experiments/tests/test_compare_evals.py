@@ -1,10 +1,13 @@
 """The comparison table must average seeds, pair games and report intervals correctly."""
 # // START GENAI — Claude, 24.12.2026
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -40,6 +43,17 @@ class CompareTests(unittest.TestCase):
         a, b = {1: dict(Arena={0: True})}, {2: dict(Arena={0: True})}
         self.assertIsNone(compare.difference(a, b, ['Arena'], np.random.default_rng(0)))
         self.assertEqual(compare.rates(a, ['Ring']), [])
+
+    def test_says_when_the_means_are_not_of_the_same_agents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for seed in (1, 2):
+                write(f'{folder}/all-s{seed}-none.json', dict(Arena=[0, 1]))
+            write(f'{folder}/all-s2-model.json', dict(Arena=[1, 1]))
+            for names, said in (('none', 'model'), True), (('none', 'none2'), False):
+                shown = io.StringIO()
+                with mock.patch('sys.argv', ['compare_evals', *(f'{n}={folder}/all-s*-{n.rstrip("2")}.json' for n in names)]), redirect_stdout(shown):
+                    compare.main()
+                self.assertEqual('Not the same training seeds' in shown.getvalue(), said)
 
 
 if __name__ == '__main__':

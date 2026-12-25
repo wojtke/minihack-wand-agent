@@ -16,9 +16,12 @@ jobs run at low priority, and nothing new starts while macOS reports that memory
 newest job is paused and later continued. On battery every job is paused. A paused job keeps its place in memory
 and loses nothing. "after": names of jobs that must finish first.
 
+On a Linux server that others use as well: "others": 35 pauses all jobs while other programs take more than 35% of the
+processor, and lets them go on when these have been quiet for a while (QUIET).
+
 Stopping the queue (SIGTERM, Ctrl-C) stops its jobs. After SIGUSR1 the queue ends but its jobs go on, and the next
 queue started on the same file takes them over; such a job counts as finished if its "result" file exists.
-macOS only (ps, sysctl, pmset). Log: <queue>.log; output of each job: <queue folder>/logs/<name>.log.
+For macOS (ps, sysctl, pmset) and Linux (/proc). Log: <queue>.log; output of each job: <queue folder>/logs/<name>.log.
 """
 # // START GENAI — Claude, 24.12.2026
 import argparse
@@ -34,14 +37,30 @@ from pathlib import Path
 SAMPLE = 5          # seconds per processor measurement
 SETTLE = 60         # seconds to wait after a start or a change before the next one
 PATIENCE = 30       # seconds a job may take to save its work when the queue is stopped
+QUIET = 300         # seconds without much work of other programs before paused jobs go on
+LINUX = sys.platform.startswith('linux')
 
 
 def output(*command):
     return subprocess.run(command, capture_output=True, text=True, env={**os.environ, 'LC_ALL': 'C'}).stdout
 
 
+def processes(proc=Path('/proc')):
+    """Linux: (process group, processor seconds so far, bytes of memory) of every process."""
+    tick, page = os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE')
+    for stat in proc.glob('[0-9]*/stat'):
+        try:
+            fields = stat.read_text().rsplit(')', 1)[1].split()   # the name of the program may contain blanks
+        except OSError:                                           # it has just ended
+            continue
+        yield int(fields[2]), (int(fields[11]) + int(fields[12])) / tick, page * int(fields[21])
+
+
 def used(jobs):
     """(processor seconds so far, bytes of memory) of the jobs with these process groups, workers included."""
+    if LINUX:
+        mine = [(seconds, memory) for group, seconds, memory in processes() if group in jobs]
+        return sum(s for s, _ in mine), sum(m for _, m in mine)
     seconds = memory = 0
     for line in output('ps', '-Ao', 'pgid=,rss=,time=').splitlines():
         group, kilobytes, clock = line.split()
@@ -52,15 +71,30 @@ def used(jobs):
     return seconds, memory
 
 
+def busy(stat=Path('/proc/stat')):
+    """Linux: processor seconds that all programs together have used so far. Steal, what other customers of the host take, is not work."""
+    user, nice, system, _, _, irq, softirq = map(int, stat.read_text().split('\n', 1)[0].split()[1:8])
+    return (user + nice + system + irq + softirq) / os.sysconf('SC_CLK_TCK')
+
+
+def free_memory(meminfo=Path('/proc/meminfo')):
+    """Linux: the share of the memory that programs can still get."""
+    sizes = {line.split(':')[0]: int(line.split()[1]) for line in meminfo.read_text().splitlines()}
+    return sizes['MemAvailable'] / sizes['MemTotal']
+
+
 def measure(jobs):
-    """Over SAMPLE seconds: (processor %, memory %) taken by the jobs, on mains power, macOS reports that memory is short."""
-    start, before = time.monotonic(), used(jobs)[0]
+    """Over SAMPLE seconds: (processor %, memory %) taken by the jobs, on mains power, the system is short of memory, processor %
+    taken by all other programs (None: unknown)."""
+    start, before, all_before = time.monotonic(), used(jobs)[0], busy() if LINUX else 0
     time.sleep(SAMPLE)
     after, memory = used(jobs)
-    cpu = max(0, after - before) / (time.monotonic() - start) / os.cpu_count()
-    total = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
-    return (100 * cpu, 100 * memory / total, 'AC Power' in output('pmset', '-g', 'batt').splitlines()[0],
-            int(output('sysctl', '-n', 'kern.memorystatus_vm_pressure_level')) > 1)
+    share = 100 / (time.monotonic() - start) / os.cpu_count()
+    cpu, memory = share * max(0, after - before), 100 * memory / (os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'))
+    if LINUX:
+        return cpu, memory, True, free_memory() < 0.2, max(0., share * (busy() - all_before) - cpu)
+    return (cpu, memory, 'AC Power' in output('pmset', '-g', 'batt').splitlines()[0],
+            int(output('sysctl', '-n', 'kern.memorystatus_vm_pressure_level')) > 1, None)
 
 
 def limit(limits, now):
@@ -128,6 +162,7 @@ class Queue:
     def run(self):
         over = 0
         changed = 0.0
+        disturbed = -QUIET   # when other programs were busy last
         self.log(f'queue started, process {os.getpid()}')
         try:
             while True:
@@ -143,8 +178,12 @@ class Queue:
                 if len(waiting) == len(blocked) and not self.running:
                     self.log(f'queue empty; not run because an earlier job failed: {blocked}' if blocked else 'queue empty')
                     return
-                cpu, memory, mains, short = measure({p.pid for p in self.running.values()})
+                cpu, memory, mains, short, *rest = measure({p.pid for p in self.running.values()})
+                others = rest[0] if rest else None
                 top = limit(settings['limits'], datetime.now())
+                if others is not None and others > settings['limits'].get('others', 100):
+                    disturbed = time.monotonic()
+                quiet = time.monotonic() - disturbed >= QUIET
                 needs = {j['name']: (j.get('cpu', settings['cpu_per_job']), j.get('memory', settings['memory_per_job']))
                          for j in settings['jobs']}
                 need = lambda name, k: needs.get(name, (settings['cpu_per_job'], settings['memory_per_job']))[k]
@@ -152,9 +191,9 @@ class Queue:
                 cpu, memory = max(cpu, sum(need(n, 0) for n in active)), max(memory, sum(need(n, 1) for n in self.running))
                 over = over + 1 if cpu > top else 0
                 settled = time.monotonic() - changed > SETTLE
-                if not mains:
+                if not mains or not quiet:
                     for name in active:
-                        self.pause(name, 'on battery')
+                        self.pause(name, f'other programs take {others:.0f}% of the processor' if mains else 'on battery')
                 elif over >= 3 and active:
                     self.pause(active[-1], f'jobs take {cpu:.0f}% of the processor, limit {top}%')
                     over, changed = 0, time.monotonic()
@@ -170,7 +209,7 @@ class Queue:
                         changed = time.monotonic()
                 self.state.write_text(json.dumps(dict(
                     time=f'{datetime.now():%d.%m %H:%M:%S}', process=os.getpid(), cpu=round(cpu), memory=round(memory),
-                    limit=top, mains=mains, memory_short=short,
+                    limit=top, mains=mains, memory_short=short, others=others and round(others), quiet=quiet,
                     running={n: p.pid for n, p in self.running.items()}, paused=self.paused, done=self.done,
                     waiting=[j['name'] for j in waiting if j['name'] not in self.running]), indent=1))
                 time.sleep(SAMPLE)

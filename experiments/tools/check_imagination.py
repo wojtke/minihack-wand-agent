@@ -38,7 +38,7 @@ def play(agent, level, seeds):
     def start(env):
         i, seed = waiting.pop(0)
         obs = env.reset(seed)
-        return dict(player=planning.Player(env, agent.policy.initial_state(1)), obs=obs, i=i, seed=seed, thoughts=[], rewards=[])
+        return dict(player=planning.Player(env, agent.policy.initial_state(1), np.random.default_rng([agent.seed, seed])), obs=obs, i=i, seed=seed, thoughts=[], rewards=[])
     try:
         games = [start(env) for env in envs]
         while games:

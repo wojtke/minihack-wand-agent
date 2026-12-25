@@ -27,9 +27,9 @@ class PoliteQueueTests(unittest.TestCase):
     def run_queue(self, folder, jobs, readings):
         """Runs the queue on a list of (processor, memory, mains, memory is short) readings; the last one repeats."""
         path = Path(folder, 'queue.json')
-        path.write_text(json.dumps(dict(limits=dict(LIMITS, night=60), cpu_per_job=20, memory_per_job=4, jobs=jobs)))
+        path.write_text(json.dumps(dict(limits=dict(LIMITS, night=60, others=35), cpu_per_job=20, memory_per_job=4, jobs=jobs)))
         readings = iter(readings + [readings[-1]] * 1000)
-        with mock.patch.object(polite_queue, 'measure', lambda jobs: next(readings)), \
+        with mock.patch.object(polite_queue, 'measure', lambda jobs: next(readings)), mock.patch.object(polite_queue, 'QUIET', 0.4), \
                 mock.patch.object(polite_queue, 'SAMPLE', 0.05), mock.patch.object(polite_queue, 'SETTLE', 0.1):
             polite_queue.Queue(path).run()
         return path.with_suffix('.log').read_text(), json.loads(path.with_suffix('.state.json').read_text())
@@ -71,6 +71,31 @@ class PoliteQueueTests(unittest.TestCase):
             self.assertIn('paused a: jobs take 90% of the processor, limit 60%', log)
             self.assertEqual(log.count('continued a'), 2)
             self.assertIn('finished a (exit 0)', log)
+
+    def test_makes_room_for_the_other_programs_of_a_server(self):
+        """They go first: every job is paused at once, and goes on only after they have been quiet for a while."""
+        with tempfile.TemporaryDirectory() as folder:
+            free, taken = (10, 30, True, False, 5.), (10, 30, True, False, 50.)
+            log, _ = self.run_queue(folder, [job('a', 1.5)], [free] * 4 + [taken] * 3 + [free])
+            times = {word: next(datetime.strptime(line[:14], '%d.%m %H:%M:%S') for line in log.splitlines() if word in line) for word in ('paused a', 'continued a')}
+            self.assertIn('paused a: other programs take 50% of the processor', log)
+            self.assertLessEqual(times['paused a'], times['continued a'])
+            self.assertIn('finished a (exit 0)', log)
+            log, _ = self.run_queue(folder, [job('b', 0.1)], [taken] * 4 + [free])
+            self.assertIn('finished b (exit 0)', log)
+
+    def test_reads_the_numbers_of_linux(self):
+        with tempfile.TemporaryDirectory() as folder:
+            proc, tick, page = Path(folder), os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE')
+            for pid, name, group, user, system, pages in ((10, 'python', 10, 5 * tick, tick, 100), (11, 'a (b) c', 10, 2 * tick, 0, 50), (12, 'sshd', 12, 9 * tick, 0, 7)):
+                (proc / str(pid)).mkdir()
+                before = f'{pid} ({name}) S 1 {group} {group} 0 -1 4194304 1 2 3 4 {user} {system} 0 0 20 0 1 0 12345 99999999 {pages} 18446744073709551615'
+                (proc / str(pid) / 'stat').write_text(before)
+            self.assertEqual(sorted(polite_queue.processes(proc)), [(10, 2.0, 50 * page), (10, 6.0, 100 * page), (12, 9.0, 7 * page)])
+            (proc / 'stat').write_text(f'cpu  {10 * tick} {20 * tick} {5 * tick} 999999 777 {tick} {2 * tick} 5555 0 0\ncpu0 1 1 1\n')
+            self.assertEqual(polite_queue.busy(proc / 'stat'), 38)
+            (proc / 'meminfo').write_text('MemTotal:       12000000 kB\nMemFree:          100000 kB\nMemAvailable:    3000000 kB\n')
+            self.assertEqual(polite_queue.free_memory(proc / 'meminfo'), 0.25)
 
     def test_measures_only_its_own_jobs_and_their_workers(self):
         """One busy worker process = one core of this job; the same work outside the job does not count."""

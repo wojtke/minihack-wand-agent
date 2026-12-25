@@ -82,7 +82,15 @@ def latent(fast, state, steps):
     return score + weight * value
 
 
+def ranks(x):
+    """0 for the smallest; equal numbers share their mean rank."""
+    _, group, count = np.unique(x, return_inverse=True, return_counts=True)
+    return (np.cumsum(count) - (count + 1) / 2)[group]
+
+
 def correlation(a, b):
+    """Spearman's: only the order of the inputs counts, as the judges answer in different units (logits, chances, returns)."""
+    a, b = ranks(np.round(a, 6)), ranks(np.round(b, 6))
     a, b = a - a.mean(), b - b.mean()
     size = np.sqrt((a ** 2).sum() * (b ** 2).sum())
     return float((a * b).sum() / size) if size > 1e-9 else 0.0

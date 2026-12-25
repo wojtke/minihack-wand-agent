@@ -3,25 +3,30 @@
 python tools/make_queue.py --code runs/code-0c30bf6/experiments --planning-code runs/code-1234567/experiments
 
 Every job is one shell command that runs a frozen copy of the code, so later changes cannot touch runs in
-progress. The order is the order of importance: the first ready job that fits starts.
+progress. The order is the order of importance: the first ready job that fits starts. --groups: only a part of
+the jobs, e.g. those for another computer.
 """
 # // START GENAI — Claude, 24.12.2026
 import argparse
 import json
 from pathlib import Path
 
-PYTHON = '/Users/woj/projects/minihack-wand-agent/experiments/.venv/bin/python -W ignore'
+PYTHON = '/Users/woj/projects/minihack-wand-agent/experiments/.venv/bin/python'
 KINDS = dict(all='ppo-text-lstm-maps-sil', easypro='ppo-text-lstm-easypro-14g-sil',
              noriver='ppo-text-lstm-maps-no-river-sil', nopeek='ppo-text-lstm-maps-no-peek-sil')
-LEVELS = ('Easy Medium Hard Pro Arena ArenaPillars Ring Ring3 River River3 Peek4 Peek6 Horde2 Horde3 '
-          'EasyMirror MediumMirror HardMirror')
-STUDY = 'Pro Arena Ring River Peek4 Peek6 Horde2'   # one level of every kind, for the studies with many variants
+TRAINED = 'Easy Medium Hard Pro Arena ArenaPillars Ring Ring3 River River3 Peek4 Peek6 Horde2 Horde3'
+LEVELS = TRAINED + ' EasyMirror MediumMirror HardMirror'
+STUDY = 'Pro ArenaPillars Ring River Peek4 Peek6 Horde3'    # for the studies with many variants: where there is something to lose
 RACES = ' '.join(f'Arena:race={r}' for r in range(-2, 5))   # moves of head start to the wand
+SEEDS = 1, 2, 3
+# The planner: exact play against known monsters in the learned model, simple rules for the rest; and the older one, that
+# imagines whole games.
+SOLVER, RULES, ROLLOUTS = dict(copies=0, solve=1), dict(copies=0), dict(copies=4, horizon=30)
 
 
 class Queue:
-    def __init__(self, runs, code, settings):
-        self.runs, self.code, self.jobs, self.settings = Path(runs).resolve(), Path(code).resolve(), [], settings
+    def __init__(self, runs, code, python=PYTHON):
+        self.runs, self.code, self.jobs, self.python = Path(runs).resolve(), Path(code).resolve(), [], f'{python} -W ignore'
 
     def use(self, code):
         """The jobs added from here on run this copy of the code."""
@@ -29,44 +34,45 @@ class Queue:
 
     def add(self, name, commands, outputs, **settings):
         """commands run one after another and write `outputs`; the last output shows that the job is complete.
-        What an interrupted earlier attempt left behind is moved aside first, never deleted."""
-        aside = ' '.join(map(str, outputs))
-        clean = f'for f in {aside}; do if [ -e $f ]; then mv $f $f.$(date +%m%d-%H%M%S); fi; done'
-        self.jobs.append(dict(name=name, command=['zsh', '-c', ' && '.join([f'cd {self.code}', clean, *commands])],
+        What an interrupted earlier attempt left behind is moved to the folder aside/ first, never deleted."""
+        files, aside = ' '.join(map(str, outputs)), self.runs / 'aside'
+        clean = f'for f in {files}; do if [ -e $f ]; then mkdir -p {aside} && mv $f {aside}/{name}-$(basename $f).$(date +%m%d-%H%M%S); fi; done'
+        self.jobs.append(dict(name=name, command=['bash', '-c', ' && '.join([f'cd {self.code}', clean, *commands])],
                               env=dict(OPENBLAS_NUM_THREADS='1'), result=str(outputs[-1]), **settings))
 
     def evaluate(self, model, out, levels=LEVELS, games=200):
-        return (f'{PYTHON} -m wand_agent.evaluate --model "{model}" --levels {levels} --games {games} --workers 1 --out {out}')
+        return (f'{self.python} -m wand_agent.evaluate --model "{model}" --levels {levels} --games {games} --workers 1 --out {out}')
 
-    # --- step 2: the agents ---
+    # --- the agents ---
 
-    def train(self, kind, seed, name=None, options='', **settings):
+    def train(self, kind, seed, name=None, options='', after=(), start=None, folder='generalization', **settings):
         name = name or f'{kind}-s{seed}'
-        out = self.runs / 'generalization' / name
-        self.add(name, [
-            f'{PYTHON} -m wand_agent.ppo --config configs/{KINDS[kind]}.json --seed {seed} --map-pool {self.runs}/map-pool '
-            f'--env-workers 0 {options} --out {out}',
-            self.evaluate(out / 'latest.npz', out / 'eval.json')], [out, out / 'eval.json'], **settings)
-
-    # --- step 3: planning with a learned model ---
+        out = self.runs / folder / name
+        start = f'--init-from {start} ' if start else ''
+        self.add(name if folder == 'generalization' else f'{folder}-{name}', [
+            f'{self.python} -m wand_agent.ppo --config configs/{KINDS[kind]}.json --seed {seed} --map-pool {self.runs}/map-pool '
+            f'--env-workers 0 {start}{options} --out {out}',
+            self.evaluate(out / 'latest.npz', out / 'eval.json')], [out, out / 'eval.json'], after=list(after), **settings)
 
     def agent(self, run):
         return self.runs / 'generalization' / run / 'latest.npz'
 
+    # --- planning with a learned model ---
+
     def model_file(self, name):
         return self.runs / 'models' / f'{name}.npz'
 
-    def player(self, agent, source, **settings):
-        """An agent that looks ahead, as evaluate.py wants it; settings change the usual ones of this queue."""
-        settings = {**self.settings, **settings} if source not in ('none', 'rule') else {}
+    @staticmethod
+    def player(agent, source, **settings):
+        """An agent that looks ahead, as evaluate.py wants it."""
         return ','.join([f'plan:agent={agent}', f'model={source}', *(f'{k}={v}' for k, v in settings.items())])
 
     def model(self, run, steps=1_000_000, name=None):
-        """A screen model learned from the games of a finished agent."""
+        """A screen model learned from so many moves of a finished agent."""
         name = name or run
         out = self.model_file(name)
         self.add(f'model-{name}', [
-            f'{PYTHON} -m wand_agent.screen_model --agent {self.agent(run)} --steps {steps} '
+            f'{self.python} -m wand_agent.screen_model --agent {self.agent(run)} --steps {steps} '
             f'--updates 20000 --workers 1 --out {out}'], [out, out.with_suffix('.json')], after=[run])
 
     def compare(self, name, players, after, levels=LEVELS, games=200, folder='planning', **settings):
@@ -75,118 +81,168 @@ class Queue:
         self.add(f'{folder}-{name}', [self.evaluate(players[label], out, levels, games) for label, out in outs.items()],
                  list(outs.values()), after=after, **settings)
 
-    def plan(self, run):
-        """The same agent alone, with the walking rule and with the learned model."""
-        agent = self.agent(run)
-        self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'),
-                               model=self.player(agent, self.model_file(run))), [f'model-{run}'])
+    def ladder(self, run):
+        """The same agent with more and more help. The first step, the network alone, is eval.json of the training. The jobs are
+        separate, so the most important player comes first."""
+        agent, model = self.agent(run), self.model_file(run)
+        self.compare(run, dict(solver=self.player(agent, model, **SOLVER)), [f'model-{run}'])
+        self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'), rules=self.player(agent, model, **RULES)),
+                     [f'model-{run}'], folder='ladder')
+
+    def controls(self, run, seed):
+        """Does the planner need a trained agent at all? (Without a trained model: see lessons.)"""
+        out = self.runs / 'untrained' / f'untrained-s{seed}' / 'latest.npz'
+        self.add(f'untrained-s{seed}', [f'{self.python} tools/untrained_agent.py --like {self.agent(run)} --seed {seed} --out {out}'],
+                 [out.parent, out], after=[run])
+        self.compare(run, dict(untrained=self.player(out, self.model_file(run), **SOLVER)), [f'model-{run}', f'untrained-s{seed}'], folder='controls')
+
+    def rollouts(self, run, games=100):
+        """The planner that imagines whole games: with the simple rules in them, and with nothing but the agent's own network."""
+        agent, model = self.agent(run), self.model_file(run)
+        self.compare(run, dict(rollouts=self.player(agent, model, **ROLLOUTS), free=self.player(agent, model, **ROLLOUTS, rules=0)),
+                     [f'model-{run}'], STUDY, games, 'rollouts')
+
+    def real(self, run, games=50):
+        """Copies of the real game instead of the model: the ceiling. Slow, so fewer games."""
+        self.compare(run, dict(real=self.player(self.agent(run), 'real', **ROLLOUTS)), [run], STUDY, games, 'real', cpu=20)
 
     def check(self, run):
         """Which rules of the game has the model learned, and do its forecasts come true?"""
         agent, model = self.agent(run), self.model_file(run)
         physics, truth = (self.runs / folder / f'{run}.json' for folder in ('physics', 'truth'))
         self.add(f'check-{run}', [
-            f'{PYTHON} tools/check_physics.py --agent {agent} --model {model} --steps 200000 --out {physics}',
-            f'{PYTHON} tools/check_imagination.py --model "{self.player(agent, model)}" --levels {LEVELS} --games 50 --out {truth}'],
+            f'{self.python} tools/check_physics.py --agent {agent} --model {model} --steps 200000 --out {physics}',
+            f'{self.python} tools/check_imagination.py --model "{self.player(agent, model, **ROLLOUTS)}" --levels {LEVELS} --games 50 --out {truth}'],
             [physics, truth], after=[f'model-{run}'])
 
-    def real(self, run, games=50):
-        """Copies of the real game instead of the model: the ceiling. Slow, so fewer games."""
-        self.compare(run, dict(real=self.player(self.agent(run), 'real')), [run], games=games, folder='real', cpu=20)
+    # --- when does looking ahead help? ---
 
-    # --- learning from the planner, and as a control the same processor time for ordinary training ---
-
-    def apprentice(self, run, moves=500_000, rounds=2, workers=4):
-        out, model = self.runs / 'apprentice' / run, self.model_file(run)
-        plan = ','.join(f'{k}={v}' for k, v in self.settings.items())
-        self.add(f'learn-{run}', [
-            f'{PYTHON} -m wand_agent.apprentice --agent {self.agent(run)} --model {model} --moves {moves} --rounds {rounds} '
-            f'--workers {workers} --plan {plan} --out {out}'], [out], after=[f'model-{run}'], cpu=10 * workers, memory=4 * workers)
-        self.compare(run, dict(alone=out / 'latest.npz', planning=self.player(out / 'latest.npz', model)), [f'learn-{run}'], folder='apprentice-eval')
-
-    def more(self, run, steps=30_000_000):
-        out, kind = self.runs / 'more' / run, run.split('-')[0]
-        self.add(f'more-{run}', [
-            f'{PYTHON} -m wand_agent.ppo --config configs/{KINDS[kind]}.json --seed {int(run.split("-s")[1])} --map-pool {self.runs}/map-pool '
-            f'--env-workers 0 --init-from {self.agent(run)} --steps {steps} --out {out}',
-            self.evaluate(out / 'latest.npz', out / 'eval.json')], [out, out / 'eval.json'], after=[run])
-
-    # --- step 4: MuZero ---
-
-    def muzero(self, run, steps=10_000_000, simulations=(0, 16)):
-        out = self.runs / 'muzero' / run
-        self.add(f'muzero-{run}', [
-            f'{PYTHON} -m wand_agent.muzero --init-from {self.agent(run)} --steps {steps} --seed {int(run.split("-s")[1])} '
-            f'--map-pool {self.runs}/map-pool --env-workers 0 --out {out}'], [out], after=[run])
-        self.compare(run, {f'{n}': f'search:model={out}/latest.npz,simulations={n}' for n in simulations}, [f'muzero-{run}'], folder='muzero-eval')
-
-    # --- step 5: when does looking ahead help? ---
-
-    def studies(self, run):
-        agent, model = self.agent(run), self.model_file(run)
-        after = [f'model-{run}']
-        self.compare(run, {f'copies{n}': self.player(agent, model, copies=n) for n in (1, 16)}
-                     | {f'horizon{n}': self.player(agent, model, horizon=n) for n in (5, 15, 60)}, after, STUDY, folder='study-imagination')
-        # A worse model: the same networks, learned from fewer moves.
-        few = {f'{n // 1000}k': n for n in (10_000, 100_000)}
+    def lessons(self, run, games=100):
+        """The main experiment: one turn (the rules) or many turns ahead (exact play), with a model that has learned from 0 to 1 000 000 moves."""
+        agent, few = self.agent(run), {f'{n // 1000}k': n for n in (0, 10_000, 100_000)}
         for label, steps in few.items():
             self.model(run, steps, f'{run}-{label}')
-        self.compare(run, {label: self.player(agent, self.model_file(f'{run}-{label}')) for label in few},
-                     [f'model-{run}-{label}' for label in few], STUDY, folder='study-lessons')
-        self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'), model=self.player(agent, model)),
-                     after, RACES, folder='study-race')
+        models = {label: self.model_file(f'{run}-{label}') for label in few} | {'1000k': self.model_file(run)}
+        self.compare(run, {f'{name}-{label}': self.player(agent, model, **player) for label, model in models.items()
+                           for name, player in (('rules', RULES), ('solver', SOLVER))},
+                     [f'model-{run}', *(f'model-{run}-{label}' for label in few)], STUDY, games, 'study-lessons')
 
-    def exchange(self, seed):
-        """What has to know the new maps, the agent or its model? Each with the other's model."""
-        few, all_ = f'easypro-s{seed}', f'all-s{seed}'
-        self.compare(f'pair-s{seed}', {'easypro-agent-all-model': self.player(self.agent(few), self.model_file(all_)),
-                                  'all-agent-easypro-model': self.player(self.agent(all_), self.model_file(few))},
-                     [f'model-{few}', f'model-{all_}'], folder='study-exchange')
+    def depth(self, run, games=100):
+        """How many turns must be looked ahead?"""
+        self.compare(run, {f'depth{n}': self.player(self.agent(run), self.model_file(run), **SOLVER, sweeps=n) for n in (1, 2, 4, 8, 16, 32)},
+                     [f'model-{run}'], STUDY, games, 'study-depth')
+
+    def race(self, run, games=100):
+        """Who reaches the wand first? The harder the race, the more there is to plan."""
+        agent, model = self.agent(run), self.model_file(run)
+        self.compare(run, dict(none=self.player(agent, 'none'), rules=self.player(agent, model, **RULES), solver=self.player(agent, model, **SOLVER)),
+                     [f'model-{run}'], RACES, games, 'study-race')
+
+    # --- learning from the planner; as a control as many moves of ordinary training on the same levels ---
+
+    def apprentice(self, run, moves=500_000, rounds=2, workers=4):
+        out, model, plan = self.runs / 'apprentice' / run, self.model_file(run), ','.join(f'{k}={v}' for k, v in SOLVER.items())
+        self.add(f'learn-{run}', [
+            f'{self.python} -m wand_agent.apprentice --agent {self.agent(run)} --model {model} --levels {TRAINED} --moves {moves} --rounds {rounds} '
+            f'--workers {workers} --plan {plan} --out {out}'], [out], after=[f'model-{run}'], cpu=10 * workers, memory=4 * workers)
+        self.compare(run, dict(alone=out / 'latest.npz'), [f'learn-{run}'], folder='apprentice-eval')
+        self.train('all', int(run.split('-s')[1]), run, f'--steps {moves * rounds}', [run], self.agent(run), 'control')
+
+    # --- MuZero ---
+
+    def muzero(self, run, options, steps=3_000_000, simulations=(0, 16)):
+        out = self.runs / 'muzero' / run
+        self.add(f'muzero-{run}', [
+            f'{self.python} -m wand_agent.muzero --init-from {self.agent(run)} --steps {steps} --seed {int(run.split("-s")[1])} '
+            f'--map-pool {self.runs}/map-pool --env-workers 0 {options} --out {out}'], [out], after=[run])
+        self.compare(run, {f'{n}': f'search:model={out}/latest.npz,simulations={n}' for n in simulations}, [f'muzero-{run}'], folder='muzero-eval')
+
+
+def fill(queue, a):
+    """All jobs, by group."""
+    every = [f'{kind}-s{seed}' for kind in ('easypro', 'all') for seed in SEEDS]
+    left_out = [f'{kind}-s{seed}' for kind in ('noriver', 'nopeek') for seed in SEEDS]
+
+    def agents():
+        queue.use(a.code)
+        for kind, seeds in (('all', SEEDS), ('easypro', SEEDS), ('noriver', SEEDS), ('nopeek', SEEDS)):
+            for seed in seeds:
+                queue.train(kind, seed)
+
+    def planning():
+        queue.use(a.planning_code)
+        for run in every:
+            queue.model(run)
+        for run in every:
+            queue.ladder(run)
+        for seed in SEEDS:
+            queue.controls(f'easypro-s{seed}', seed)
+
+    def studies():
+        queue.use(a.planning_code)
+        for seed in SEEDS:
+            queue.lessons(f'easypro-s{seed}')
+            queue.depth(f'easypro-s{seed}')
+        for run in every:
+            queue.race(run)
+
+    def student():
+        queue.use(a.planning_code)
+        for seed in SEEDS:
+            queue.apprentice(f'easypro-s{seed}')
+
+    def muzero():
+        queue.use(a.planning_code)
+        for seed in SEEDS[:2]:
+            queue.muzero(f'all-s{seed}', a.muzero)
+
+    def older():
+        """The older planner, the ceiling and what the model has learned."""
+        queue.use(a.planning_code)
+        for run in ('easypro-s1', 'all-s1'):
+            queue.check(run)
+            queue.rollouts(run)
+            queue.real(run)
+
+    def unseen():
+        """Agents that have never met one kind of map, with a planner whose model has not met it either."""
+        queue.use(a.planning_code)
+        for run in left_out:
+            queue.model(run)
+            queue.compare(run, dict(solver=queue.player(queue.agent(run), queue.model_file(run), **SOLVER)), [f'model-{run}'])
+
+    def maps():
+        """How many different maps does an agent need?"""
+        queue.use(a.code)
+        for seed in SEEDS[:2]:
+            for count in (10, 100, 1000):
+                queue.train('all', seed, f'maps{count}-s{seed}', f'--map-count {count}')
+
+    def long():
+        queue.use(a.code)
+        queue.train('all', 1, 'long-s1', '--steps 100000000')
+
+    groups = dict(agents=agents, planning=planning, studies=studies, student=student, muzero=muzero, older=older, unseen=unseen, maps=maps, long=long)
+    for name in a.groups or groups:
+        if name != 'muzero' or a.muzero is not None:   # its settings are decided by short trials first
+            groups[name]()
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    p.add_argument('--code', required=True, help='Frozen copy of experiments/ for training and plain evaluation')
+    p.add_argument('--code', required=True, help='Frozen copy of experiments/ for training')
     p.add_argument('--planning-code', required=True, help='Frozen copy of experiments/ for planning and MuZero')
     p.add_argument('--runs', default='runs')
     p.add_argument('--out', default='runs/queue.json')
     p.add_argument('--day', type=int, default=60, help='Percent of the computer the jobs may take until 22:00')
     p.add_argument('--night', type=int, default=80)
-    p.add_argument('--plan', required=True, help='Settings of the planner in every job, e.g. copies=4,horizon=30')
+    p.add_argument('--python', default=PYTHON)
+    p.add_argument('--groups', nargs='+', choices=('agents', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'),
+                   help='Default: all, in the order of importance')
+    p.add_argument('--muzero', help='Settings of the MuZero training, e.g. "--imitate 0.1"; without them no MuZero jobs')
     a = p.parse_args()
-    queue = Queue(a.runs, a.code, dict(x.split('=') for x in a.plan.split(',')))
-    first = (('all', 1), ('easypro', 1), ('noriver', 1), ('all', 2), ('all', 3), ('easypro', 2), ('noriver', 2))
-    second = (('easypro', 3), ('noriver', 3), ('nopeek', 1), ('nopeek', 2), ('nopeek', 3))
-    best = [f'all-s{seed}' for seed in (1, 2, 3)]
-    for runs in (first, second):
-        queue.use(a.code)
-        for kind, seed in runs:
-            queue.train(kind, seed)
-        queue.use(a.planning_code)
-        for kind, seed in runs:
-            queue.model(f'{kind}-s{seed}')
-            queue.plan(f'{kind}-s{seed}')
-            if kind in ('all', 'easypro'):
-                queue.check(f'{kind}-s{seed}')
-        if runs is first:
-            for run in best:
-                queue.apprentice(run)
-                queue.muzero(run)
-            for run in best:
-                queue.real(run)
-            queue.use(a.code)
-            for run in best:
-                queue.more(run)
-    for run in best:
-        queue.studies(run)
-    for seed in (1, 2, 3):
-        queue.exchange(seed)
-    queue.use(a.code)
-    for seed in (1, 2, 3):   # how many different maps does an agent need?
-        for count in (10, 100, 1000):
-            queue.train('all', seed, f'maps{count}-s{seed}', f'--map-count {count}')
-    for seed in (1, 2):
-        queue.train('all', seed, f'long-s{seed}', '--steps 100000000')
+    queue = Queue(a.runs, a.code, a.python)
+    fill(queue, a)
     out = Path(a.out)
     state = out.with_suffix('.state.json')
     if out.exists() and state.exists():   # a queue recognises the jobs it takes over by their exact command

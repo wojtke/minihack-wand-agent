@@ -96,6 +96,7 @@ def main():
         p.error('Use positive games and held-out seeds in [100000000, 2**31)')
     if a.workers <= 0: p.error('Use at least one worker')
     if a.out.exists(): p.error('Output already exists; choose a new --out')
+    if a.sample and ':' in a.model: p.error('--sample is only for a checkpoint: a planner chooses by itself')
     report = dict(model=a.model, games_per_level=a.games, seed_start=a.seed_start, bonus=0,
                   policy='sample' if a.sample else 'greedy', levels={})
     files = [Path(part.split('=')[-1]) for part in a.model.partition(':')[2].split(',')] if ':' in a.model else [Path(a.model)]

@@ -104,6 +104,7 @@ class ApprenticeTests(unittest.TestCase):
         self.assertLess(report['before']['like_the_planner'], 0.7)
         self.assertGreater(report['after']['like_the_planner'], 0.9)
         self.assertLess(report['after']['policy'], 0.5 * report['before']['policy'])
+        self.assertEqual(report['after']['policy'], min(c['policy'] for c in report['checks']))   # the best one is kept
         self.assertLess(report['after']['value'], report['before']['value'])
 
     def test_a_shot_that_was_not_fired_is_forgotten_but_a_walk_goes_on(self):

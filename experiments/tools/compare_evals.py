@@ -72,6 +72,8 @@ def main():
     a = p.parse_args()
     data = {name: read(pattern) for name, _, pattern in (v.partition('=') for v in a.variants)}
     names, rng = list(data), np.random.default_rng(0)
+    if len({tuple(sorted(runs)) for runs in data.values()}) > 1:   # the differences below use only the seeds that both have
+        print('Not the same training seeds, so the means cannot be compared: ' + '; '.join(f'{name} {sorted(runs)}' for name, runs in data.items()))
     seen = {level for runs in data.values() for run in runs.values() for level in run}
     known = [level for group in GROUPS.values() for level in group]
     levels = [level for level in known if level in seen] + sorted(seen - set(known))
@@ -88,7 +90,7 @@ def main():
             cells.append('-' if not values else f'{np.mean(values):.0f}' + (f' ({min(values):.0f}-{max(values):.0f})' if len(values) > 1 else ''))
         print(f'{title:18}' + ''.join(f'{c:>{width}}' for c in cells))
     if len(names) > 1:
-        print(f'\ndifference to {names[0]}, percentage points [95% interval over games]')
+        print(f'\ndifference to {names[0]}, percentage points [95% interval over games, for just these agents: new trainings may differ more]')
         for title, group in rows[len(levels):] or rows:
             cells = []
             for name in names[1:]:
