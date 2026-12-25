@@ -53,8 +53,8 @@ class Queue:
         start = f'--init-from {start} ' if start else ''
         self.add(name if folder == 'generalization' else f'{folder}-{name}', [
             f'{self.python} -m wand_agent.ppo --config configs/{KINDS[kind]}.json --seed {seed} --map-pool {self.runs}/map-pool '
-            f'--env-workers 0 {start}{options} --out {out}',
-            self.evaluate(out / 'latest.npz', out / 'eval.json')], [out, out / 'eval.json'], after=list(after), **settings)
+            f'--env-workers 0 {start}{options} --resume --out {out}',   # goes on where it was interrupted, so nothing is moved aside
+            self.evaluate(out / 'latest.npz', out / 'eval.json')], [out / 'eval.json'], after=list(after), **settings)
 
     def agent(self, run):
         return self.runs / 'generalization' / run / 'latest.npz'

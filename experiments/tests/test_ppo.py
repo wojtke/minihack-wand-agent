@@ -1,8 +1,10 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -13,8 +15,8 @@ from wand_agent.agents import PPOAgent, load_agent
 from wand_agent.env import AgentEnv
 from wand_agent.features import DIM, PublicMemory
 from wand_agent.native import ALL_LEVELS, KEYS
-from wand_agent.ppo import (ActorCritic, PackedInputs, SelfImitation, check_config, compute_gae, entropy_coef, level_mix, load_model,
-                            length_groups, pad_games, ppo_update, save_model, sil_update)
+from wand_agent.ppo import (ActorCritic, PackedInputs, SelfImitation, check_config, compute_gae, cut_log, entropy_coef, find_checkpoint, level_mix,
+                            load_model, length_groups, pad_games, ppo_update, restore, save_model, save_state, sil_update)
 from wand_agent.rnd import RND, RunningMeanStd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -412,6 +414,138 @@ class TrainingSmokeTests(unittest.TestCase):
             refused = train('third', '--init-from', str(start), '--lstm', '8')
             self.assertEqual(refused.returncode, 2)
             self.assertIn('differs', refused.stderr)
+
+
+# // START GENAI — Claude, 26.12.2026
+class ResumeTests(unittest.TestCase):
+    """A run that is cut off goes on where it stopped (25.12.2026: the computer restarted in the middle of six runs)."""
+
+    def start(self, folder, *extra, warmup=2, steps=40_000, base='ppo-memory.json', **settings):
+        config = {**json.loads((ROOT / 'configs' / base).read_text()), 'save_every': 1024, 'resume_warmup': warmup, 'steps': steps, **settings}
+        path = Path(folder, 'config-in.json')
+        path.write_text(json.dumps(config))
+        return subprocess.Popen([sys.executable, '-m', 'wand_agent.ppo', '--config', str(path), '--out', str(Path(folder, 'run')), '--resume', *extra],
+                                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def cut_off(self, folder, number, after=4096, **options):
+        """Start a run, and once it has saved something send it this signal."""
+        run, out = self.start(folder, **options), Path(folder, 'run')
+        for _ in range(1200):
+            if any(int(p.stem.split('-')[1]) >= after for p in out.glob('step-*.npz')) and (out / 'state.pt').exists():
+                break
+            time.sleep(0.05)
+        run.send_signal(number)
+        text = run.communicate(timeout=60)[0]
+        self.assertNotEqual(run.returncode, 0, text)
+        return out
+
+    def finish(self, folder, **options):
+        run = self.start(folder, **options)
+        text = run.communicate(timeout=300)[0]
+        self.assertEqual(run.returncode, 0, text)
+        return text
+
+    def check_logs(self, out, steps, batch):
+        rows = [json.loads(line) for line in (out / 'metrics.jsonl').read_text().splitlines()]
+        self.assertEqual([r['global_step'] for r in rows], list(range(batch, steps + 1, batch)))   # nothing missing, nothing twice
+        for r in rows:
+            self.assertAlmostEqual(r['learning_rate'], json.loads((out / 'config.json').read_text())['learning_rate'] * (1 - (r['iteration'] - 1) / len(rows)))
+        self.assertEqual(sorted(r['seconds'] for r in rows), [r['seconds'] for r in rows])
+        games = [json.loads(line)['global_step'] for line in (out / 'episodes.jsonl').read_text().splitlines()]
+        self.assertEqual(games, sorted(games))
+        self.assertLessEqual(games[-1], steps)
+        summary = json.loads((out / 'summary.json').read_text())
+        self.assertEqual((summary['status'], summary['steps']), ('finished', steps))
+        return rows
+
+    def test_goes_on_after_being_killed_and_after_being_stopped(self):
+        for number in (signal.SIGKILL, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(number), tempfile.TemporaryDirectory() as folder:
+                out = self.cut_off(folder, number, lstm=8, steps=20_480)
+                self.finish(folder, lstm=8, steps=20_480)
+                self.check_logs(out, 20_480, 256)
+                resumed = [json.loads(line) for line in (out / 'resumed.jsonl').read_text().splitlines()]
+                self.assertEqual([(r['only_weights'], r['warmup_moves']) for r in resumed], [(False, 512)])
+                self.assertGreaterEqual(resumed[0]['global_step'], 4096)
+                before = (out / 'latest.npz').read_bytes()
+                self.assertIn('finished already', self.finish(folder, lstm=8, steps=20_480))
+                self.assertEqual(before, (out / 'latest.npz').read_bytes())
+
+    def test_goes_on_from_the_weights_alone_with_curiosity_and_imitation(self):
+        """As the six runs of 25.12.2026 had to."""
+        options = dict(base='ppo.json', rnd=True, sil=True, lstm=16, adaptive_levels=True, save_every=896, steps=12_544, env_workers=0)
+        with tempfile.TemporaryDirectory() as folder:
+            out = self.cut_off(folder, signal.SIGKILL, after=1792, **options)
+            (out / 'state.pt').unlink()
+            newest = sorted(out.glob('step-*.npz'))[-1]
+            text = self.finish(folder, **options)
+            rows = self.check_logs(out, 12_544, 896)
+            self.assertTrue(all(np.isfinite(r['rnd_loss']) for r in rows))
+            resumed = json.loads((out / 'resumed.jsonl').read_text())
+            self.assertEqual((resumed['global_step'], resumed['only_weights']), (int(newest.stem.split('-')[1]), True))
+            self.assertIn('resumed_at', text)
+
+    def test_the_policy_stays_as_it_is_until_the_rest_has_been_built_up_again(self):
+        options = dict(base='ppo.json', rnd=True, sil=True, lstm=16, save_every=896, env_workers=0)
+        with tempfile.TemporaryDirectory() as folder:
+            self.finish(folder, steps=2688, **options)
+            out = Path(folder, 'run')
+            (out / 'summary.json').write_text(json.dumps(dict(status='interrupted')))   # cut off just before its end
+            weights = {k: v.clone() for k, v in load_model(out / 'latest.npz').state_dict().items()}
+            old = torch.load(out / 'state.pt', weights_only=True)
+            self.finish(folder, steps=2688, **options)
+            for name, value in load_model(out / 'latest.npz').state_dict().items():
+                self.assertTrue(torch.equal(value, weights[name]), name)
+            self.assertEqual(old['step'], 2688)
+            self.assertGreater(float(old['rnd']['stats']['obs'][2]), 2688 - 1)
+
+    def test_everything_that_is_saved_comes_back(self):
+        torch.manual_seed(0)
+        def parts():
+            model, rnd = ActorCritic(6, 3, (8,), 'tanh', True, 4, 2), RND(6, 8, 4)
+            return model, rnd, torch.optim.Adam([dict(params=list(model.parameters())), dict(params=list(rnd.predictor.parameters()))], 1e-3)
+        model, rnd, optimizer = parts()
+        for _ in range(3):
+            obs = torch.randn(5, 2, 6)
+            rnd.update_obs_stats(obs)
+            rnd.intrinsic_reward(obs)
+            (rnd.loss(obs.reshape(-1, 6)) + model.sequence(obs, model.initial_state(2))[0].square().mean()).backward()
+            optimizer.step()
+        with tempfile.TemporaryDirectory() as folder:
+            save_state(Path(folder, 'state.pt'), 1000, model, optimizer, rnd)
+            save_model(model, Path(folder, 'step-000000900.npz'))
+            step, state, weights = find_checkpoint(Path(folder))
+            self.assertEqual(step, 1000)
+            again, rnd2, optimizer2 = parts()
+            again.load_state_dict(weights)
+            restore(state, optimizer2, rnd2)
+            obs = torch.randn(5, 2, 6)
+            for a, b in zip(rnd.intrinsic_reward(obs), rnd2.intrinsic_reward(obs)):
+                self.assertTrue(torch.equal(a, b))
+            for x, y in ((optimizer, optimizer2),):
+                for p, q in zip([p for g in x.param_groups for p in g['params']], [p for g in y.param_groups for p in g['params']]):
+                    self.assertTrue(torch.equal(p, q))
+                    if p in x.state:
+                        self.assertTrue(torch.equal(x.state[p]['exp_avg_sq'], y.state[q]['exp_avg_sq']))
+            save_model(model, Path(folder, 'step-000002000.npz'))   # newer than the state: only its weights
+            self.assertEqual(find_checkpoint(Path(folder))[:2], (2000, None))
+            self.assertEqual(find_checkpoint(Path(folder, 'nothing')), (0, None, None))
+
+    def test_refuses_other_settings_and_cuts_logs_cleanly(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.finish(folder, steps=512)
+            (Path(folder, 'run', 'summary.json')).unlink()
+            run = self.start(folder, steps=512, learning_rate=0.5)
+            self.assertIn("other settings: ['learning_rate']", run.communicate(timeout=60)[0])
+            self.assertEqual(run.returncode, 2)
+            path = Path(folder, 'log.jsonl')
+            path.write_text('{"global_step": 1, "a": 1}\n{"global_step": 5, "a": 2}\n{"global_step": 9, "a": 3}\n{"global_st')
+            self.assertEqual(cut_log(path, 5), dict(global_step=5, a=2))
+            self.assertEqual(path.read_text(), '{"global_step": 1, "a": 1}\n{"global_step": 5, "a": 2}\n')
+            self.assertIsNone(cut_log(path, 0))
+            self.assertEqual(path.read_text(), '')
+            self.assertIsNone(cut_log(Path(folder, 'missing'), 5))
+# // END GENAI
 
 
 class PackedInputsTests(unittest.TestCase):

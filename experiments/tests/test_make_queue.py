@@ -36,7 +36,8 @@ class MakeQueueTests(unittest.TestCase):
             own = re.findall(r'--out (\S+)', job['command'][-1])
             cleaned = re.search(r'for f in (.*?); do', job['command'][-1])[1].split()
             script = re.sub(r'for f in .*?; done', '', job['command'][-1])
-            self.assertLessEqual(set(own), set(cleaned), job['name'])
+            goes_on = re.findall(r'--resume --out (\S+)', job['command'][-1])   # a training
+            self.assertEqual(set(own) - set(cleaned), set(goes_on), job['name'])
             earlier = waits[job['name']] = set().union(*({a} | waits[a] for a in job.get('after', [])))
             for path in re.findall(rf'{self.folder}/runs/[^\s",;]+', script):
                 path = path.removesuffix('/latest.npz')

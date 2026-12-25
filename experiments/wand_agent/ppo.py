@@ -19,6 +19,8 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import signal
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -507,7 +509,59 @@ DEFAULTS = dict(lstm=0, ent_final=None, wand_bonus=0.0, death_penalty=0.0, align
                 adaptive_levels=False, min_level_share=0.05,
                 rnd=False, rnd_ext_coef=2.0, rnd_int_coef=1.0, rnd_gamma=0.99,
                 rnd_update_proportion=0.25, rnd_hidden=256, rnd_output=64,
-                sil=False, sil_coef=1.0, sil_value_coef=0.01, sil_updates=4, sil_batch=512, sil_capacity=50000)
+                sil=False, sil_coef=1.0, sil_value_coef=0.01, sil_updates=4, sil_batch=512, sil_capacity=50000,
+                resume_warmup=200)
+
+
+# // START GENAI — Claude, 26.12.2026
+def save_state(path, step, model, optimizer, rnd):
+    """Everything a run needs to go on after an interruption, but the games in progress and the won games kept for imitation."""
+    state = dict(step=step, model=model.state_dict(), optimizer=optimizer.state_dict())
+    if rnd is not None:
+        stats = {name: [s.mean, s.var, torch.tensor(s.count, dtype=torch.float64)] for name, s in (('obs', rnd.obs_stats), ('return', rnd.return_stats))}
+        state['rnd'] = dict(networks=rnd.state_dict(), stats=stats, discounted=rnd.discounted)
+    temporary = path.with_suffix('.tmp')
+    torch.save(state, temporary)
+    temporary.replace(path)
+
+
+def find_checkpoint(out):
+    """(moves done, saved state or None, weights) of an interrupted run; (0, None, None) if it has saved nothing yet."""
+    states = [torch.load(path, weights_only=True) for path in [out / 'state.pt'] if path.exists()]
+    steps = sorted(out.glob('step-*.npz'))
+    if states and (not steps or states[0]['step'] >= int(steps[-1].stem.split('-')[1])):
+        return states[0]['step'], states[0], states[0]['model']
+    if steps:
+        return int(steps[-1].stem.split('-')[1]), None, load_model(steps[-1]).state_dict()
+    return 0, None, None
+
+
+def restore(state, optimizer, rnd):
+    optimizer.load_state_dict(state['optimizer'])
+    if rnd is not None:
+        rnd.load_state_dict(state['rnd']['networks'])
+        rnd.discounted = state['rnd']['discounted']
+        for name, stats in (('obs', rnd.obs_stats), ('return', rnd.return_stats)):
+            stats.mean, stats.var, count = state['rnd']['stats'][name]
+            stats.count = float(count)
+
+
+def cut_log(path, step):
+    """Remove the rows after `step` from the end of a log: these moves are played again. Returns the last row that stays."""
+    data = path.read_bytes() if path.exists() else b''
+    end, last = len(data), None
+    while end and last is None:
+        begin = data.rfind(b'\n', 0, end - 1) + 1
+        try:
+            row = json.loads(data[begin:end])
+            last = row if row['global_step'] <= step else None
+        except ValueError:   # the last row may be cut off in the middle
+            pass
+        end = end if last is not None else begin
+    if path.exists():
+        os.truncate(path, end)
+    return last
+# // END GENAI
 
 
 def main():
@@ -556,6 +610,10 @@ def main():
                    help='With --adaptive-levels: least share of training steps per level (default 0.05)')
     p.add_argument('--init-from', type=Path, help='Start from the weights of a PPO checkpoint with the same network '
                    '(curriculum); the optimizer and the RND networks start fresh')
+    p.add_argument('--resume', action='store_true',
+                   help='Go on with the run in --out if it was interrupted (nothing to do if it is finished). First the policy plays '
+                        'resume_warmup iterations without learning, which are not counted: they fill the memory of won games and, if only '
+                        'the weights were saved, teach the new curiosity networks and set the step sizes of the optimizer')
     a = p.parse_args()
     c = {**DEFAULTS, **json.loads(a.config.read_text())}
     if a.levels:
@@ -583,17 +641,33 @@ def main():
         check_config(c)
     except ValueError as error:
         p.error(str(error))
-    a.out.mkdir(parents=True, exist_ok=False)  # never overwrite earlier evidence
+    # // START GENAI — Claude, 26.12.2026
+    done, state_, weights = 0, None, None   # moves already learned from
+    going_on = a.resume and (a.out / 'config.json').exists()
+    if going_on:
+        summary = a.out / 'summary.json'
+        if summary.exists() and json.loads(summary.read_text())['status'] == 'finished':
+            print('This run is finished already.', flush=True)
+            return
+        before = json.loads((a.out / 'config.json').read_text())
+        other = [k for k in c if k in before and k not in ('num_envs', 'env_workers') and before[k] != json.loads(json.dumps(c[k]))]
+        if other:
+            p.error(f'--resume: the run in {a.out} has other settings: {other}')
+        done, state_, weights = find_checkpoint(a.out)
+    seed = c['seed'] if not done else int(np.random.SeedSequence([c['seed'], done]).generate_state(1)[0] % 2**31)   # not the same games again
+    # // END GENAI
+    a.out.mkdir(parents=True, exist_ok=going_on)  # never overwrite earlier evidence
 
     torch.set_num_threads(1)
-    torch.manual_seed(c['seed'])
-    rng = np.random.default_rng(c['seed'])
-    envs = make_envs(c)
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    envs = make_envs({**c, 'seed': seed, 'env_seed': seed} if done else c)
     n, steps = envs.num_envs, c['num_steps']
     batch_size = n * steps
     iterations = max(1, c['steps'] // batch_size)
     c.update(num_envs=n, batch_size=batch_size, iterations=iterations)
-    (a.out / 'config.json').write_text(json.dumps(c, indent=2) + '\n')
+    if not done:
+        (a.out / 'config.json').write_text(json.dumps(c, indent=2) + '\n')
 
     heads = 2 if c['rnd'] else 1
     model = ActorCritic(envs.obs_dim, envs.n_actions, c['hidden'], c['activation'], c['shared'], c['lstm'], heads)
@@ -603,14 +677,18 @@ def main():
             p.error(f'--init-from network {start.meta} differs from this run {model.meta}')
         model.load_state_dict(start.state_dict())
         model.train()
-    parameters = list(model.parameters())
+    if weights is not None:
+        model.load_state_dict(weights)
+    groups = [dict(params=list(model.parameters()))]
     rnd = None
     if c['rnd']:
         # The curiosity bonus sees the inputs without the message, so text changes only what the policy sees.
         rnd_inputs = envs.obs_dim - (TEXT_DIM if c['text'] else 0)
         rnd = RND(rnd_inputs, c['rnd_hidden'], c['rnd_output'], c['rnd_gamma'], c['rnd_update_proportion'])
-        parameters += list(rnd.predictor.parameters())
-    optimizer = torch.optim.Adam(parameters, lr=c['learning_rate'], eps=1e-5)
+        groups.append(dict(params=list(rnd.predictor.parameters())))
+    optimizer = torch.optim.Adam(groups, lr=c['learning_rate'], eps=1e-5)
+    if state_ is not None:
+        restore(state_, optimizer, rnd)
     sil = SelfImitation(n, c['gamma'], c['sil_capacity']) if c['sil'] else None
     rollout = dict(obs=torch.zeros(steps, n, envs.obs_dim), next_obs=torch.zeros(steps, n, envs.obs_dim),
                    actions=torch.zeros(steps, n, dtype=torch.long), logp=torch.zeros(steps, n),
@@ -619,16 +697,32 @@ def main():
 
     window = defaultdict(lambda: deque(maxlen=100))
     mix_levels = [level for level in LEVELS if level in c['games']] if c['adaptive_levels'] else None
-    global_step, status, started = 0, 'failed', time.monotonic()
+    global_step, status, started = done, 'failed', time.monotonic()
+    first_iteration, warmup, last_row = done // batch_size + 1, 0, None
+    if going_on:
+        cut_log(a.out / 'episodes.jsonl', done)
+        last_row = cut_log(a.out / 'metrics.jsonl', done)
+    if done:
+        warmup = c['resume_warmup']
+        with (a.out / 'resumed.jsonl').open('a') as file:
+            file.write(json.dumps(dict(global_step=done, time=time.strftime('%Y-%m-%d %H:%M:%S'), only_weights=state_ is None,
+                                       warmup_moves=warmup * batch_size, env_seed=seed)) + '\n')
+    earlier = last_row['seconds'] if last_row else 0.0   # seconds of the parts before this one
+    for number in (signal.SIGINT, signal.SIGTERM):   # Ctrl-C, which background programs ignore otherwise; the computer shuts down
+        signal.signal(number, signal.default_int_handler)
     try:
         obs = torch.as_tensor(envs.reset())
         state = model.initial_state(n)
         first = torch.ones(n, dtype=torch.bool)
-        with (a.out / 'episodes.jsonl').open('w', buffering=1) as episodes, \
-                (a.out / 'metrics.jsonl').open('w', buffering=1) as metrics:
-            for iteration in range(1, iterations + 1):
+        with (a.out / 'episodes.jsonl').open('a', buffering=1) as episodes, \
+                (a.out / 'metrics.jsonl').open('a', buffering=1) as metrics:
+            for iteration in range(first_iteration - warmup, iterations + 1):
+                warming = iteration < first_iteration   # after an interruption: play and measure, but leave the policy as it is
+                rate = c['learning_rate']
                 if c['anneal_lr']:
-                    optimizer.param_groups[0]['lr'] = c['learning_rate'] * (1 - (iteration - 1) / iterations)
+                    rate *= 1 - (max(iteration, first_iteration) - 1) / iterations
+                for i, group in enumerate(optimizer.param_groups):   # the policy; the predictor of the curiosity bonus
+                    group['lr'] = 0.0 if warming and i == 0 else rate
                 # The update replays every game of this rollout from this memory.
                 rollout['state'] = None if state is None else tuple(s.clone() for s in state)
 
@@ -641,14 +735,15 @@ def main():
                     rollout['obs'][t], rollout['first'][t] = obs, first
                     rollout['actions'][t], rollout['logp'][t], rollout['values'][t] = action, dist.log_prob(action), values
                     next_obs, rewards, ends, infos = envs.step(action.numpy())
-                    global_step += n
+                    global_step += 0 if warming else n
                     rollout['rewards'][t] = torch.from_numpy(rewards)
                     rollout['ends'][t] = first = torch.from_numpy(ends)
                     if sil is not None:
                         sil.record(obs, action, rewards, ends, infos)
                     for info in infos:
                         if info is not None:
-                            episodes.write(json.dumps(dict(global_step=global_step, **info)) + '\n')
+                            if not warming:
+                                episodes.write(json.dumps(dict(global_step=global_step, **info)) + '\n')
                             window[info['level']].append(info)
                     obs = rollout['next_obs'][t] = torch.as_tensor(next_obs)
 
@@ -682,8 +777,12 @@ def main():
                 stats = ppo_update(model, optimizer, rollout, c, rng, rnd, entropy_coef(c, iteration, iterations))
                 if sil is not None:
                     stats.update(sil_update(model, optimizer, sil, c, rng))
+                if warming:
+                    if iteration == first_iteration - 1:
+                        print(json.dumps(dict(resumed_at=global_step, warmup_moves=warmup * batch_size, recent=progress(window))), flush=True)
+                    continue
 
-                seconds = time.monotonic() - started
+                seconds = earlier + time.monotonic() - started
                 row = dict(iteration=iteration, global_step=global_step, seconds=round(seconds, 1),
                            sps=round(global_step / seconds), learning_rate=optimizer.param_groups[0]['lr'],
                            rollout_reward=float(rollout['rewards'].sum() / n), **stats, **extra)
@@ -697,19 +796,25 @@ def main():
                     if mix_levels:
                         shown['level_share'] = extra['level_share']
                     print(json.dumps(dict(**shown, recent=progress(window))), flush=True)
+                done = global_step
                 if global_step // c['save_every'] != (global_step - batch_size) // c['save_every']:
                     save_model(model, a.out / f'step-{global_step:09d}.npz')
+                    save_state(a.out / 'state.pt', done, model, optimizer, rnd)
         status = 'finished'
     except KeyboardInterrupt:
         status = 'interrupted'
         print('Interrupted; saving the latest policy.', flush=True)
     finally:
+        if status == 'interrupted' and done:
+            save_state(a.out / 'state.pt', done, model, optimizer, rnd)
         envs.close()
         save_model(model, a.out / 'latest.npz')
-        summary = dict(status=status, steps=global_step, seconds=round(time.monotonic() - started, 1),
+        summary = dict(status=status, steps=global_step, seconds=round(earlier + time.monotonic() - started, 1),
                        recent=progress(window))
         (a.out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
         print(json.dumps(summary), flush=True)
+    if status == 'interrupted':
+        raise SystemExit(130)   # not a success: what comes next in a job must not take it for a finished run
 
 
 if __name__ == '__main__':
