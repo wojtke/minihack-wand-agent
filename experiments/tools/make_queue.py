@@ -20,10 +20,20 @@ STUDY = 'Pro ArenaPillars Ring River Peek4 Peek6 Horde3'    # for the studies wi
 RACES = ' '.join(f'Arena:race={r}' for r in range(-2, 5))   # moves of head start to the wand
 SEEDS = 1, 2, 3
 FEW = 0, 10_000, 100_000   # moves that the weaker models learn from; the others from 1 000 000
-GROUPS = 'agents', 'models', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
+GROUPS = 'agents', 'models', 'pilots', 'trials', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
+TRIAL = 360_000_000   # first game of the trials that decide about settings: never the official games (100 000 000 and on)
 # The planner: exact play against known monsters in the learned model, simple rules for the rest; and the older one, that
 # imagines whole games.
 SOLVER, RULES, ROLLOUTS = dict(copies=0, solve=1), dict(copies=0), dict(copies=4, horizon=30)
+# MuZero lost to the same training without search. What is the cause? Each trial takes one part away.
+PILOT = '--replay 1 --updates 16 --columns 7 --entropy 0.01 --shared 0 --learning-rate 0.00025 --max-grad-norm 0.5'
+PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 # no search: PPO, the control
+              self='--gradient 1 --simulations 0 --imitate 1',                 # no search, but the policy imitates itself of a moment ago
+              behave='--gradient 1 --simulations 16 --limit 1 --imitate 0',    # the search plays, but does not teach
+              weak='--gradient 1 --simulations 16 --limit 1 --imitate 0.1 --act network',   # the search teaches, but does not play
+              target='--gradient 1 --simulations 16 --limit 1 --imitate 1 --act network',
+              both='--gradient 1 --simulations 16 --limit 1 --imitate 1',      # the search plays and teaches
+              pure='--gradient 0 --simulations 24 --considered 4 --imitate 1')   # as published: no policy gradient, no limit
 
 
 class Queue:
@@ -42,8 +52,9 @@ class Queue:
         self.jobs.append(dict(name=name, command=['bash', '-c', ' && '.join([f'cd {self.code}', clean, *commands])],
                               env=dict(OPENBLAS_NUM_THREADS='1'), result=str(outputs[-1]), **settings))
 
-    def evaluate(self, model, out, levels=LEVELS, games=200):
-        return (f'{self.python} -m wand_agent.evaluate --model "{model}" --levels {levels} --games {games} --workers 1 --out {out}')
+    def evaluate(self, model, out, levels=LEVELS, games=200, first=None):
+        return (f'{self.python} -m wand_agent.evaluate --model "{model}" --levels {levels} --games {games} '
+                + (f'--seed-start {first} ' if first else '') + f'--workers 1 --out {out}')
 
     # --- the agents ---
 
@@ -77,10 +88,10 @@ class Queue:
             f'{self.python} -m wand_agent.screen_model --agent {self.agent(run)} --steps {steps} '
             f'--updates 20000 --workers 1 --out {out}'], [out, out.with_suffix('.json')], after=[run])
 
-    def compare(self, name, players, after, levels=LEVELS, games=200, folder='planning', **settings):
+    def compare(self, name, players, after, levels=LEVELS, games=200, folder='planning', first=None, **settings):
         """players: {label: model for evaluate.py}, all on the same games -> <folder>/<name>-<label>.json"""
         outs = {label: self.runs / folder / f'{name}-{label}.json' for label in players}
-        self.add(f'{folder}-{name}', [self.evaluate(players[label], out, levels, games) for label, out in outs.items()],
+        self.add(f'{folder}-{name}', [self.evaluate(players[label], out, levels, games, first) for label, out in outs.items()],
                  list(outs.values()), after=after, **settings)
 
     def ladder(self, run):
@@ -150,6 +161,36 @@ class Queue:
 
     # --- MuZero ---
 
+    def search(self, name, model, after, simulations):
+        """The same network with searches of different size before every move; "free" without a limit."""
+        self.compare(name, {str(n): f'search:model={model}/latest.npz,simulations={str(n).removesuffix("free")}' + ('' if 'free' in str(n) else ',limit=1')
+                            for n in simulations}, [after], TRAINED, 60, 'pilots-eval', TRIAL)
+
+    def pilot_start(self, run='all-s1', moves=5_001_472):
+        """A half-trained agent, and a model learned from its games."""
+        out = self.runs / 'pilots' / 'start'
+        self.add('pilot-start', [
+            f'{self.python} -m wand_agent.muzero --init-from {self.runs}/generalization/{run}/step-{moves:09d}.npz --steps 500000 --seed 3 '
+            f'--map-pool {self.runs}/map-pool --env-workers 0 --out {out}'], [out], after=[run])
+        self.search('start-s1', out, 'pilot-start', (0, 4, 16, 64, '16free', '64free'))
+
+    def pilot(self, name, seed, steps=1_000_000):
+        out = self.runs / 'pilots' / f'{name}-s{seed}'
+        self.add(f'pilot-{name}-s{seed}', [
+            f'{self.python} -m wand_agent.muzero --init-from {self.runs}/pilots/start/latest.npz --steps {steps} --seed {seed} '
+            f'--map-pool {self.runs}/map-pool --env-workers 0 {PILOT} {PILOTS[name]} --out {out}'], [out], after=['pilot-start'])
+        self.search(f'{name}-s{seed}', out, f'pilot-{name}-s{seed}', (0, 16))
+
+    def from_nothing(self, task, name, seed):
+        """Does it work at all? Tasks that PPO solves, without a trained agent to start from."""
+        out, options = self.runs / 'pilots' / f'{task}-{name}-s{seed}', PILOTS[name].replace('--considered 4', '--considered 8')
+        task = (f'--config configs/muzero-memory.json --steps 100000 --num-steps 32 --columns 8 --updates 8 --width 64 --learning-rate 0.001'
+                if task == 'memory' else
+                f'--config configs/{KINDS["easypro"]}.json --games {" ".join(["Easy"] * 14)} --steps 600000 --map-pool {self.runs}/map-pool '
+                f'--env-workers 0 --updates 16 --columns 14 --learning-rate 0.0005')
+        self.add(f'scratch-{out.name}', [f'{self.python} -m wand_agent.muzero {task} --seed {seed} --entropy 0.01 '
+                                         f'--replay {10 if name == "pure" else 1} {options} --out {out}'], [out])
+
     def muzero(self, run, options, steps=3_000_000, simulations=(0, 16)):
         out = self.runs / 'muzero' / run
         self.add(f'muzero-{run}', [
@@ -176,6 +217,25 @@ def fill(queue, a):
         for seed in SEEDS:
             for steps in FEW:
                 queue.model(f'easypro-s{seed}', steps, f'easypro-s{seed}-{steps // 1000}k')
+
+    def pilots():
+        queue.use(a.planning_code)
+        queue.pilot_start()
+        for seed in (1, 2):
+            for name in PILOTS:
+                queue.pilot(name, seed)
+        for task in ('memory', 'easy'):
+            for name in ('none', 'pure'):
+                for seed in (1, 2):
+                    queue.from_nothing(task, name, seed)
+
+    def trials():
+        """The planner with the finished agents, on trial games: is there anything left to repair before the official evaluation?"""
+        queue.use(a.planning_code)
+        for run in every[:-1]:
+            agent, model = queue.agent(run), queue.model_file(run)
+            queue.compare(run, dict(solver=queue.player(agent, model, **SOLVER), rules=queue.player(agent, model, **RULES), none=queue.player(agent, 'none')),
+                          [f'model-{run}'], games=60, folder='trials', first=TRIAL)
 
     def planning():
         queue.use(a.planning_code)
@@ -227,7 +287,7 @@ def fill(queue, a):
         queue.use(a.code)
         queue.train('all', 1, 'long-s1', '--steps 100000000')
 
-    jobs = dict(zip(GROUPS, (agents, models, planning, studies, student, muzero, older, unseen, maps, long)))
+    jobs = dict(zip(GROUPS, (agents, models, pilots, trials, planning, studies, student, muzero, older, unseen, maps, long)))
     for name in a.groups or GROUPS:
         if name != 'muzero' or a.muzero is not None:   # its settings are decided by short trials first
             jobs[name]()

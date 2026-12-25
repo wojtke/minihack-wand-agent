@@ -4,12 +4,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
+from torch import nn
 
 from wand_agent.agents import load_agent
-from wand_agent.muzero import (DEFAULTS, Fast, Lessons, MuZeroAgent, MuZeroNet, completed, draw, load, losses, save, search,
+from wand_agent.muzero import (DEFAULTS, Fast, Lessons, MuZeroAgent, MuZeroNet, completed, deal, draw, load, losses, save, search,
                                step, teach_model, train, visit_plan)
 from wand_agent.ppo import DEFAULTS as TASK
 from wand_agent.ppo import ActorCritic, make_envs
@@ -64,6 +66,9 @@ class SearchTests(unittest.TestCase):
         self.assertGreater((free[1].max(1) / free[1].min(1)).min(), 100)
         self.assertTrue((bound[1].max(1) / bound[1].min(1) <= np.exp(1.0) + 1e-9).all())
         self.assertEqual(bound[1][0].argmax(), 1)
+        # Within the imagination there is no limit: the way through several situations is searched as well as without it.
+        self.assertGreater(self.look([2], 60, trust=1.0, limit=0.01)[2][0], 0.5 * self.look([2], 60, trust=1.0)[2][0])
+        self.assertEqual(self.look([2], 60, trust=1.0, limit=0.01)[1][0].argmax(), 1)
 
     def test_no_simulations_returns_the_policy(self):
         logits = np.log([[0.2, 0.5, 0.3]])
@@ -132,16 +137,14 @@ class LearningTests(unittest.TestCase):
         ends = actions == 3
         roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=t(np.vstack([np.ones((1, n), bool), ends[:-1]])),
                     actions=t(actions), rewards=t((actions == 2).astype(np.float32)), ends=t(ends),
-                    policy=torch.full((steps, n, 4), 0.25), returns=torch.zeros(steps, n), advantages=torch.zeros(steps, n),
-                    state=(torch.zeros(n, 8), torch.zeros(n, 8)))
+                    policy=torch.full((steps, n, 4), 0.25), log_p=torch.full((steps, n), 0.25).log(), returns=torch.zeros(steps, n),
+                    advantages=torch.zeros(steps, n), state=(torch.zeros(n, 8), torch.zeros(n, 8)))
         optimizer = torch.optim.Adam(net.parameters(), 3e-3)
-        c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=0)
-        first = {k: float(v) for k, v in losses(net, draw([roll], n, rng), c).items()}
+        c, everything = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=0, imitate=1.0, entropy=0.0, shared=1, max_grad_norm=1.0), [(0, i) for i in range(n)]
+        first = {k: float(v) for k, v in losses(net, draw([roll], everything), c).items()}
         for _ in range(150):
-            out = losses(net, draw([roll], n, rng), c)
-            optimizer.zero_grad()
-            sum(out.values()).backward()
-            optimizer.step()
+            out = losses(net, draw([roll], everything), c)
+            step(net, optimizer, out, c)
         self.assertLess(float(out['reward']), 0.2 * first['reward'])
         self.assertLess(float(out['end']), 0.2 * first['end'])
 
@@ -174,17 +177,15 @@ class LearningTests(unittest.TestCase):
             actions = rng.integers(4, size=(steps, n))
             roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=torch.zeros(steps, n, dtype=torch.bool),
                         actions=t(actions), rewards=torch.zeros(steps, n), ends=torch.zeros(steps, n, dtype=torch.bool),
-                        policy=torch.full((steps, n, 4), 0.25), returns=torch.zeros(steps, n),
+                        policy=torch.full((steps, n, 4), 0.25), log_p=torch.full((steps, n), 0.25).log(), returns=torch.zeros(steps, n),
                         advantages=t(np.select([actions == 2, actions == 1], [1., -1.], 0.).astype(np.float32)),
                         state=(torch.zeros(n, 8), torch.zeros(n, 8)))
-            c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=gradient, clip_coef=0.2, ent_coef=0.01)
+            c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=gradient, clip_coef=0.2, imitate=1.0, entropy=0.01, shared=1, max_grad_norm=1.0)
             optimizer = torch.optim.Adam(net.parameters(), 3e-3)
             for _ in range(60):
-                out = losses(net, draw([roll], n, rng), c)
+                out = losses(net, draw([roll], [(0, i) for i in range(n)]), c)
                 self.assertEqual('gradient' in out, bool(gradient))
-                optimizer.zero_grad()
-                sum(out.values()).backward()
-                optimizer.step()
+                step(net, optimizer, out, c)
             with torch.no_grad():
                 _, h, _ = net.observe(roll['obs'], tuple(x[None] for x in roll['state']), roll['first'])
                 chances[gradient] = net.predict(h)[0].softmax(-1).mean((0, 1))
@@ -198,14 +199,14 @@ class LearningTests(unittest.TestCase):
         rng = np.random.default_rng(0)
         roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=torch.zeros(steps, n, dtype=torch.bool),
                     actions=t(rng.integers(4, size=(steps, n))), ends=torch.zeros(steps, n, dtype=torch.bool),
-                    policy=torch.full((steps, n, 4), 0.25), returns=t(rng.normal(size=(steps, n)).astype(np.float32)),
+                    policy=torch.full((steps, n, 4), 0.25), log_p=torch.zeros(steps, n), returns=t(rng.normal(size=(steps, n)).astype(np.float32)),
                     advantages=torch.zeros(steps, n), state=(torch.zeros(n, 8), torch.zeros(n, 8)))
         agents, models = {}, {}
         for shared in (0, 1):
             for reward in (0., 3.):   # only the model learns from the rewards
-                net, c = small_net(), dict(unroll=4, unroll_share=1.0, rng=np.random.default_rng(1), gradient=0, imitate=1.0, shared=shared, max_grad_norm=0.5)
+                net, c = small_net(), dict(unroll=4, unroll_share=1.0, rng=np.random.default_rng(1), gradient=0, imitate=1.0, entropy=0.0, shared=shared, max_grad_norm=0.5)
                 optimizer = torch.optim.SGD(net.parameters(), 0.1)
-                batch = draw([{**roll, 'rewards': torch.full((steps, n), reward)}], n, np.random.default_rng(2))
+                batch = draw([{**roll, 'rewards': torch.full((steps, n), reward)}], [(0, i) for i in range(n)])
                 for _ in range(3):   # the reward layer starts at zero: at first it sends nothing back
                     step(net, optimizer, losses(net, batch, c), c)
                 agents[shared, reward] = torch.cat([p.detach().ravel() for p in net.agent.parameters()])
@@ -216,6 +217,65 @@ class LearningTests(unittest.TestCase):
         start = small_net()
         self.assertFalse(torch.equal(agents[0, 0.], torch.cat([p.detach().ravel() for p in start.agent.parameters()])))   # it learns its value
         self.assertTrue(all(torch.isfinite(x).all() for x in (*agents.values(), *models.values())))
+        c.update(imitate=0.0, shared=0)   # only the value learns: no gradient for the policy at all, which must not be an error
+        step(net, optimizer, losses(net, batch, c), c)
+
+    def test_games_are_dealt_like_cards(self):
+        rng = np.random.default_rng(0)
+        picks = [pick for part in deal(1, 28, 7, 16, rng) for pick in part]
+        self.assertEqual(sorted(picks), sorted([(0, i) for i in range(28)] * 4))   # four epochs of PPO
+        self.assertEqual([len(set(part)) for part in deal(3, 4, 5, 6, rng)], [5] * 6)
+        self.assertEqual(len({p for part in deal(3, 4, 4, 3, rng) for p in part}), 12)
+        self.assertEqual(list(deal(1, 4, 2, 0, rng)), [])
+
+    def test_the_entropy_bonus_works_against_certainty(self):
+        steps, n, t = 16, 8, torch.from_numpy
+        sure, after = torch.tensor([0.97, 0.01, 0.01, 0.01]), {}
+        for entropy in (0.0, 0.5):
+            rng, net = np.random.default_rng(0), small_net()
+            roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=torch.zeros(steps, n, dtype=torch.bool),
+                        actions=torch.zeros(steps, n, dtype=torch.long), rewards=torch.zeros(steps, n), ends=torch.zeros(steps, n, dtype=torch.bool),
+                        policy=sure.expand(steps, n, 4), log_p=torch.zeros(steps, n), returns=torch.zeros(steps, n), advantages=torch.zeros(steps, n),
+                        state=(torch.zeros(n, 8), torch.zeros(n, 8)))
+            c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=0, imitate=1.0, entropy=entropy, shared=0, max_grad_norm=1.0)
+            optimizer = torch.optim.Adam(net.parameters(), 1e-2)
+            for _ in range(80):
+                out = losses(net, draw([roll], [(0, i) for i in range(n)]), c)
+                step(net, optimizer, out, c)
+            after[entropy] = float(out['entropy'])
+        self.assertLess(after[0.0], 0.4)
+        self.assertGreater(after[0.5], after[0.0] + 0.2)
+
+    def test_what_is_written_down_about_every_input(self):
+        """The chance of the played input, for PPO's ratio, belongs to what it was drawn from: the search or the network alone."""
+        for act in ('network', 'search'):
+            with tempfile.TemporaryDirectory() as folder:
+                c = {**TASK, **json.loads((ROOT / 'configs' / 'ppo-memory.json').read_text()), **DEFAULTS}
+                c.update(lstm=16, num_steps=16, columns=4, updates=1, simulations=4, seed=0, width=32, gradient=1.0, act=act, replay=1, trust=2.0)
+                envs = make_envs(c)
+                c['steps'] = 16 * envs.num_envs
+                envs.close()
+                kept = []
+                def spy(replay, picks):
+                    kept.append(replay[0])
+                    return draw(replay, picks)
+                with mock.patch('wand_agent.muzero.draw', spy):
+                    torch.manual_seed(0)
+                    agent = ActorCritic(3, 2, (8,), 'relu', True, 16, 1)
+                    net = MuZeroNet(agent, 32)
+                    nn.init.normal_(net.agent.critic.weight, std=3.0)   # so that the search has an opinion
+                    start = {k: v.clone() for k, v in net.state_dict().items()}
+                    train(c, Path(folder), net)
+                roll, net = kept[0], MuZeroNet(ActorCritic(3, 2, (8,), 'relu', True, 16, 1), 32)
+                net.load_state_dict(start)
+                with torch.no_grad():
+                    _, h, _ = net.observe(roll['obs'], tuple(x[None] for x in roll['state']), roll['first'])
+                    own = net.predict(h)[0].log_softmax(-1)
+                self.assertGreater(float((roll['policy'] - own.exp()).abs().max()), 0.02)
+                source = own if act == 'network' else roll['policy'].log()
+                torch.testing.assert_close(roll['log_p'], source.gather(-1, roll['actions'][..., None])[..., 0], atol=1e-4, rtol=0)
+                row = json.loads(Path(folder, 'metrics.jsonl').read_text())
+                self.assertAlmostEqual(row['search_kl'], float((roll['policy'] * (roll['policy'].log() - own)).sum(-1).mean()), places=4)
 
     def test_run_from_a_given_agent_teaches_the_model_first(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -232,7 +292,9 @@ class LearningTests(unittest.TestCase):
             self.assertEqual(['reward' in r for r in rows], [False, True, True, True])
             self.assertEqual(['policy' in r for r in rows], [False, False, True, True])
             self.assertEqual(['gradient' in r for r in rows], [False, False, True, True])
-            self.assertAlmostEqual(rows[3]['learning_rate'], c['learning_rate'] * 0.25 * 2 / c['warmup'])   # rises, while the end of the run comes closer
+            self.assertEqual([r['learning_rate'] for r in rows[:2]], [0, 0])
+            self.assertAlmostEqual(rows[2]['learning_rate'], c['learning_rate'] * 1 / c['warmup'])   # falls from the first iteration of learning
+            self.assertAlmostEqual(rows[3]['learning_rate'], c['learning_rate'] * 0.5 * 2 / c['warmup'])   # on, and rises during the warm-up
             self.assertFalse(torch.equal(net.agent.actor.weight, given))
             first = load(Path(folder, f'step-{2 * batch:09d}.npz'))   # saved after the model has learned
             self.assertTrue(torch.equal(first.agent.actor.weight, given))

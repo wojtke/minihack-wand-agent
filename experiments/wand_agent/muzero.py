@@ -24,7 +24,12 @@ idea of Muesli (Hessel et al., 2021): the search compares inputs that were not p
 model; the gradient knows the truth, but only about the input that was played. From the same paper: --limit 1 lets
 the search change the policy by a factor of e at most, so that a wrong value of the model does little harm.
 --simulations 0 --imitate 0 --gradient 1 is the control: the same learning without any search, that is PPO.
+--act network: the network chooses the inputs, as in PPO, and the search only gives a target to learn from.
 --shared 0: the losses of the model do not change the agent, whose features and memory the model uses.
+
+Every search makes the policy a little more certain, and imitating it makes that permanent, so the certainty adds up
+from one iteration to the next. --entropy works against it; "entropy" and "search_kl" (how far the search moves the
+policy) in metrics.jsonl show it.
 
 The games are split into two groups that take turns: one steps in other processes while the search
 works for the other. `copies` = parallel games per entry of `games`.
@@ -211,7 +216,8 @@ def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0,
 
     model.imagine(e, h, c, action): the learned model. noise: 1 while training (tries different inputs),
     0 for play. trust: weight of Q against the policy; a difference of 1 in return outweighs a policy
-    ratio of about exp(50 * trust). limit: if not 0, the search changes the logits of the policy by at most so much.
+    ratio of about exp(50 * trust). limit: if not 0, the search changes the logits of the policy by at most so much; only
+    in the real situation: in the imagined ones it looks for what is best according to the model.
     Returns (input [B], improved policy [B, A], value of the situation [B]).
     """
     n, actions = logits.shape
@@ -235,7 +241,7 @@ def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0,
         count = visits[g, node]
         q = completed(total[g, node] / np.maximum(count, 1), count, np.exp(prior[g, node]), values[g, node])
         bonus = trust * (50 + count.max(-1, keepdims=True)) * q
-        if limit:   # measured from what the policy itself would get
+        if limit and not node.any():   # measured from what the policy itself would get
             bonus = np.clip(bonus - (np.exp(prior[g, node]) * bonus).sum(-1, keepdims=True), -limit, limit)
         return bonus, count, q
 
@@ -322,13 +328,13 @@ def losses(net, batch, c):
     """batch: dict of [T, N] tensors (obs, first, actions, rewards, ends, policy, advantages, returns) and state, the memory before it."""
     e, h, m = net.observe(batch['obs'], batch['state'], batch['first'])
     logits, values = net.predict(h)
-    out = dict(policy=cross_entropy(batch['policy'], logits).mean(), value=0.5 * ((values - batch['returns']) ** 2).mean())
+    log_p = logits.log_softmax(-1)
+    out = dict(policy=cross_entropy(batch['policy'], logits).mean(), value=0.5 * ((values - batch['returns']) ** 2).mean(),
+               entropy=-(log_p.exp() * log_p).sum(-1).mean())
     if c['gradient']:
-        # The improved policy has chosen the input, so it is the "old policy" of PPO.
-        log_p, played = logits.log_softmax(-1), batch['actions'][..., None]
-        ratio = (log_p.gather(-1, played) - batch['policy'].clamp(min=1e-6).log().gather(-1, played))[..., 0].exp()
+        ratio = (log_p.gather(-1, batch['actions'][..., None])[..., 0] - batch['log_p']).exp()
         gain = torch.minimum(ratio * batch['advantages'], ratio.clamp(1 - c['clip_coef'], 1 + c['clip_coef']) * batch['advantages'])
-        out['gradient'] = -(gain - c['ent_coef'] * (log_p.exp() * log_p).sum(-1)).mean()
+        out['gradient'] = -gain.mean()
     # Unroll the model from a part of the real steps, all at once.
     steps, n = batch['actions'].shape
     k = c['unroll']
@@ -384,9 +390,10 @@ class Lessons:
 def step(net, optimizer, out, c):
     """One step of learning from the losses of a batch. The agent and the model are clipped apart: the gradient of the
     model is much larger, and clipped together it would leave the agent almost no step."""
-    weights = {**WEIGHTS, 'policy': c['imitate'], 'gradient': c['gradient']}
-    own = sum(weights[name] * out[name] for name in ('policy', 'value', 'gradient') if name in out)
-    model = sum(weights[name] * value for name, value in out.items() if name not in ('policy', 'value', 'gradient'))
+    weights = {**WEIGHTS, 'policy': c['imitate'], 'gradient': c['gradient'], 'entropy': -c['entropy']}
+    of_agent = 'policy', 'value', 'gradient', 'entropy'
+    own = sum(weights[name] * out[name] for name in of_agent if name in out)
+    model = sum(weights[name] * value for name, value in out.items() if name not in of_agent)
     if not torch.isfinite(own + model):
         raise RuntimeError('Nonfinite loss')
     optimizer.zero_grad()
@@ -394,7 +401,7 @@ def step(net, optimizer, out, c):
         (own + model).backward()
     else:
         own.backward(retain_graph=True)
-        kept = [q.grad.clone() for q in net.agent.parameters()]
+        kept = [None if q.grad is None else q.grad.clone() for q in net.agent.parameters()]
         model.backward()
         for q, grad in zip(net.agent.parameters(), kept):
             q.grad = grad
@@ -425,7 +432,8 @@ def teach_model(net, lessons, updates, c, rng, batch=512):
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
                 num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
-                gradient=0.0, imitate=1.0, limit=0.0, shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000, log_every=10, keep_lessons=0)
+                gradient=0.0, imitate=1.0, entropy=0.0, limit=0.0, act='search', shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000,
+                log_every=10, keep_lessons=0)
 
 
 def main():
@@ -447,6 +455,8 @@ def main():
     source = a.config or a.init_from.parent / 'config.json'
     c = {**TASK, **json.loads(source.read_text())}
     c.update({name: getattr(a, name) for name in DEFAULTS}, seed=a.seed, steps=a.steps)
+    if c['act'] not in ('search', 'network'):
+        p.error('--act: search or network')
     for name in ('games', 'map_pool', 'env_workers'):
         if getattr(a, name) is not None:
             c[name] = getattr(a, name)
@@ -515,6 +525,7 @@ def train(c, out, agent=None):
     window, replay = defaultdict(lambda: deque(maxlen=100)), deque(maxlen=c['replay'])
     batch_size = n * steps
     iterations, learned = max(1, c['steps'] // batch_size), 0
+    lessons_only = min(iterations, math.ceil(c['model_steps'] / batch_size))   # iterations before the learning starts
     settings = {**c, 'rng': rng}
     global_step, status, started, spent = 0, 'failed', time.monotonic(), dict(search=0.0, game=0.0, learning=0.0)
     lessons = Lessons()
@@ -544,13 +555,14 @@ def train(c, out, agent=None):
                 # they can be whatever the gradient is, and a trained agent loses much of what it knows by them.
                 learned += not model_only
                 for group, rate in zip(optimizer.param_groups, rates):
-                    group['lr'] = rate * max(0.05, 1 - (iteration - 1) / iterations) * min(1, learned / max(1, c['warmup']))
+                    group['lr'] = (rate * max(0.05, 1 - (learned - 1) / max(1, iterations - lessons_only)) * min(1, learned / max(1, c['warmup']))
+                                   if learned else 0.0)
                 roll = dict(obs=np.zeros((steps, n, envs.obs_dim), np.float32), first=np.zeros((steps, n), bool),
                             actions=np.zeros((steps, n), np.int64), rewards=np.zeros((steps, n), np.float32),
                             ends=np.zeros((steps, n), bool), policy=np.zeros((steps, n, envs.n_actions), np.float32),
-                            values=np.zeros((steps, n), np.float32),
+                            values=np.zeros((steps, n), np.float32), log_p=np.zeros((steps, n), np.float32),
                             state=(np.concatenate([g.h for g in groups]), np.concatenate([g.m for g in groups])))
-                changed = 0
+                changed = moved = 0
                 for t in range(steps):
                     for g in groups:
                         if t:
@@ -561,8 +573,15 @@ def train(c, out, agent=None):
                         action, policy, _ = search(fast, state, logits, value, 0 if model_only else c['simulations'], rng, gamma,
                                                    1.0, c['considered'], c['trust'], c['limit'])
                         changed += int((policy.argmax(1) != logits.argmax(1)).sum())
+                        own = log_softmax(logits)
+                        moved += float((policy * (np.log(np.maximum(policy, 1e-12)) - own)).sum())
+                        # What the input is drawn from is the "old policy" of PPO.
+                        drawn_from = own if c['act'] == 'network' else np.log(np.maximum(policy, 1e-6))
+                        if c['act'] == 'network':
+                            action = (own + rng.gumbel(size=own.shape)).argmax(1)
                         action = np.where(rng.random(g.n) < careless[g.columns], rng.integers(envs.n_actions, size=g.n), action)
-                        for name, value_ in (('obs', g.obs), ('first', g.first), ('actions', action), ('policy', policy), ('values', value)):
+                        for name, value_ in (('obs', g.obs), ('first', g.first), ('actions', action), ('policy', policy), ('values', value),
+                                             ('log_p', np.take_along_axis(drawn_from, action[:, None], 1)[:, 0])):
                             roll[name][t, g.columns] = value_
                         _, g.h, g.m = state
                         spent['search'] += time.perf_counter() - clock
@@ -590,8 +609,8 @@ def train(c, out, agent=None):
                         lessons.save(out / 'lessons.npz')
                     stats.update({name: [value] for name, value in teach_model(net, lessons, c['model_updates'], c, rng).items()})
                     lessons = None
-                for _ in range(0 if model_only else c['updates']):
-                    out_losses = losses(net, draw(replay, c['columns'], rng), settings)
+                for picks in deal(len(replay), n, c['columns'], 0 if model_only else c['updates'], rng):
+                    out_losses = losses(net, draw(replay, picks), settings)
                     step(net, optimizer, out_losses, c)
                     for name, value in out_losses.items():
                         stats[name].append(float(value.detach()))
@@ -601,6 +620,7 @@ def train(c, out, agent=None):
                 seconds = time.monotonic() - started
                 row = dict(iteration=iteration, global_step=global_step, seconds=round(seconds, 1), sps=round(global_step / seconds),
                            learning_rate=optimizer.param_groups[0]['lr'], model_only=model_only, search_changes=round(changed / batch_size, 3),
+                           search_kl=round(moved / batch_size, 5),
                            **{k: round(float(np.mean(v)), 5) for k, v in stats.items()})
                 metrics.write(json.dumps(row) + '\n')
                 if iteration % c['log_every'] == 0 or iteration == iterations:
@@ -621,11 +641,22 @@ def train(c, out, agent=None):
     return net
 
 
-def draw(replay, columns, rng):
-    """Whole game columns from recent rollouts, joined side by side."""
-    picks = [(replay[int(rng.integers(len(replay)))], int(rng.integers(replay[0]['actions'].shape[1]))) for _ in range(columns)]
+def deal(rollouts, n, columns, updates, rng):
+    """Which games to learn from in each update: `columns` pairs (rollout, game). Like cards: none comes again before all have
+    been dealt, so with one rollout this is what PPO does, epochs of minibatches."""
+    pack = []
+    for _ in range(updates):
+        if len(pack) < columns:
+            pack += [divmod(int(i), n) for i in rng.permutation(rollouts * n)]
+        yield pack[:columns]
+        pack = pack[columns:]
+
+
+def draw(replay, picks):
+    """Whole game columns from recent rollouts, joined side by side. picks: pairs (rollout, game)."""
+    picks = [(replay[r], i) for r, i in picks]
     join = lambda key: torch.stack([r[key][:, i] for r, i in picks], 1)
-    batch = {key: join(key) for key in ('obs', 'first', 'actions', 'rewards', 'ends', 'policy', 'advantages', 'returns')}
+    batch = {key: join(key) for key in ('obs', 'first', 'actions', 'rewards', 'ends', 'policy', 'log_p', 'advantages', 'returns')}
     batch['state'] = tuple(torch.stack([r['state'][k][i] for r, i in picks])[None] for k in (0, 1))
     return batch
 

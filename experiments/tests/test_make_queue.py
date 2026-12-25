@@ -40,7 +40,7 @@ class MakeQueueTests(unittest.TestCase):
             self.assertEqual(set(own) - set(cleaned), set(goes_on), job['name'])
             earlier = waits[job['name']] = set().union(*({a} | waits[a] for a in job.get('after', [])))
             for path in re.findall(rf'{self.folder}/runs/[^\s",;]+', script):
-                path = path.removesuffix('/latest.npz')
+                path = re.sub(r'/(latest|step-\d+)\.npz$', '', path)
                 if path not in own + cleaned and not path.endswith('map-pool'):
                     self.assertIn(made[path], earlier, f'{job["name"]} needs {path}')
             for path in set(own + cleaned):   # a job may write a file into a folder that it moved aside before
@@ -65,6 +65,13 @@ class MakeQueueTests(unittest.TestCase):
         self.assertIn('Arena:race=-2', levels)
         for level in levels:
             evaluate.level_name(level)
+
+    def test_only_results_for_the_report_use_the_official_games(self):
+        for job in self.make()['jobs']:
+            for part in job['command'][-1].split(' && '):
+                if 'wand_agent.evaluate' in part:
+                    trial = '/pilots-eval/' in part or '/trials/' in part
+                    self.assertEqual('--seed-start 360000000' in part, trial, part)
 
     def test_a_part_of_the_jobs_can_go_to_another_computer(self):
         jobs = self.make('--groups', 'maps', 'long', '--python', '/other/python')['jobs']
