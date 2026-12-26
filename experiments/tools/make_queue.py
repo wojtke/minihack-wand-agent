@@ -32,6 +32,7 @@ PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 #
               behave='--gradient 1 --simulations 16 --limit 1 --imitate 0',    # the search plays, but does not teach
               weak='--gradient 1 --simulations 16 --limit 1 --imitate 0.1 --act network',   # the search teaches, but does not play
               target='--gradient 1 --simulations 16 --limit 1 --imitate 1 --act network',
+              advice='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 1 --act network',   # only what the search would change is taught
               both='--gradient 1 --simulations 16 --limit 1 --imitate 1',      # the search plays and teaches
               pure='--gradient 0 --simulations 24 --considered 4 --imitate 1')   # as published: no policy gradient, no limit
 

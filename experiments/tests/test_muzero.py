@@ -194,6 +194,40 @@ class LearningTests(unittest.TestCase):
         self.assertLess(float(chances[1][1]), 0.23)
         self.assertLess(float(chances[1][2]), 0.35)   # clipped: one batch moves the policy only so far
 
+    def test_advice_teaches_only_what_the_search_would_change(self):
+        """The policy has learned something since it played. Imitation pulls it back to what the search saw, advice does not."""
+        steps, n, t = 32, 8, torch.from_numpy
+        rng = np.random.default_rng(0)
+        roll = dict(obs=t(rng.normal(size=(steps, n, 6)).astype(np.float32)), first=torch.zeros(steps, n, dtype=torch.bool),
+                    actions=t(rng.integers(4, size=(steps, n))), rewards=torch.zeros(steps, n), ends=torch.zeros(steps, n, dtype=torch.bool),
+                    log_p=torch.zeros(steps, n), returns=torch.zeros(steps, n), advantages=torch.zeros(steps, n),
+                    state=(torch.zeros(n, 8), torch.zeros(n, 8)))
+        net = small_net()
+        with torch.no_grad():       # the policy is uniform now
+            net.agent.actor.weight.zero_(), net.agent.actor.bias.zero_()
+        weights = {name: value.clone() for name, value in net.state_dict().items()}
+        after = {}
+        for found in ('the same', 'input 3'):
+            was, better = ((torch.full((4,), 0.25), torch.tensor([0., 0., 0., 0.5])) if found == 'input 3' else
+                           (torch.tensor([0.4, 0.2, 0.2, 0.2]), torch.zeros(4)))
+            roll.update(own=was.log().expand(steps, n, 4), policy=(was.log() + better).softmax(-1).expand(steps, n, 4))
+            for way in ('advice', 'imitate', 'not clipped'):
+                net.load_state_dict(weights)
+                c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=0, clip_coef=100. if way == 'not clipped' else 0.2, imitate=float(way == 'imitate'),
+                         advice=float(way != 'imitate'), entropy=0., shared=0, max_grad_norm=1.0)
+                optimizer = torch.optim.Adam(net.agent.parameters(), 3e-3)
+                for _ in range(80):
+                    out = losses(net, draw([roll], [(0, i) for i in range(n)]), c)
+                    step(net, optimizer, out, c)
+                with torch.no_grad():
+                    _, h, _ = net.observe(roll['obs'], tuple(x[None] for x in roll['state']), roll['first'])
+                    after[found, way] = net.predict(h)[0].softmax(-1).mean((0, 1))
+        self.assertLess(float((after['the same', 'advice'] - 0.25).abs().max()), 1e-4)
+        self.assertGreater(float(after['the same', 'imitate'][0]), 0.35)
+        self.assertGreater(float(after['input 3', 'advice'][3]), 0.26)
+        self.assertLess(float(after['input 3', 'advice'][3]), float(after['input 3', 'not clipped'][3]) - 0.2)
+        self.assertLess(float(after['input 3', 'advice'][0]), 0.25)
+
     def test_the_model_can_learn_without_changing_the_agent(self):
         steps, n, t = 16, 8, torch.from_numpy
         rng = np.random.default_rng(0)

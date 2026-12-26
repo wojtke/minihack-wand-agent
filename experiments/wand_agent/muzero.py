@@ -24,6 +24,9 @@ idea of Muesli (Hessel et al., 2021): the search compares inputs that were not p
 model; the gradient knows the truth, but only about the input that was played. From the same paper: --limit 1 lets
 the search change the policy by a factor of e at most, so that a wrong value of the model does little harm.
 --simulations 0 --imitate 0 --gradient 1 is the control: the same learning without any search, that is PPO.
+Imitation is also a brake: the target is close to the policy of a moment ago, so it pulls back what the gradient has just taught.
+--advice 1 --imitate 0 has no brake. Only what the search would change counts: the clipped gain of PPO, not for the input that was
+played but for all of them, with the advantages that the model has found. Where the search agrees with the policy, nothing is taught.
 --act network: the network chooses the inputs, as in PPO, and the search only gives a target to learn from.
 --shared 0: the losses of the model do not change the agent, whose features and memory the model uses.
 
@@ -335,6 +338,13 @@ def losses(net, batch, c):
         ratio = (log_p.gather(-1, batch['actions'][..., None])[..., 0] - batch['log_p']).exp()
         gain = torch.minimum(ratio * batch['advantages'], ratio.clamp(1 - c['clip_coef'], 1 + c['clip_coef']) * batch['advantages'])
         out['gradient'] = -gain.mean()
+    if c.get('advice'):
+        old = batch['own']   # what the policy was when it played, for every input
+        found = batch['policy'].clamp_min(1e-12).log() - old
+        found = found - (old.exp() * found).sum(-1, keepdim=True)   # how much better than the policy itself is each input?
+        ratio = (log_p - old).exp()
+        gain = torch.minimum(ratio * found, ratio.clamp(1 - c['clip_coef'], 1 + c['clip_coef']) * found)
+        out['advice'] = -(old.exp() * gain).sum(-1).mean()
     # Unroll the model from a part of the real steps, all at once.
     steps, n = batch['actions'].shape
     k = c['unroll']
@@ -390,8 +400,8 @@ class Lessons:
 def step(net, optimizer, out, c):
     """One step of learning from the losses of a batch. The agent and the model are clipped apart: the gradient of the
     model is much larger, and clipped together it would leave the agent almost no step."""
-    weights = {**WEIGHTS, 'policy': c['imitate'], 'gradient': c['gradient'], 'entropy': -c['entropy']}
-    of_agent = 'policy', 'value', 'gradient', 'entropy'
+    weights = {**WEIGHTS, 'policy': c['imitate'], 'gradient': c['gradient'], 'advice': c.get('advice', 0), 'entropy': -c['entropy']}
+    of_agent = 'policy', 'value', 'gradient', 'advice', 'entropy'
     own = sum(weights[name] * out[name] for name in of_agent if name in out)
     model = sum(weights[name] * value for name, value in out.items() if name not in of_agent)
     if not torch.isfinite(own + model):
@@ -432,7 +442,7 @@ def teach_model(net, lessons, updates, c, rng, batch=512):
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
                 num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
-                gradient=0.0, imitate=1.0, entropy=0.0, limit=0.0, act='search', shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000,
+                gradient=0.0, imitate=1.0, advice=0.0, entropy=0.0, limit=0.0, act='search', shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000,
                 log_every=10, keep_lessons=0)
 
 
@@ -560,6 +570,7 @@ def train(c, out, agent=None):
                 roll = dict(obs=np.zeros((steps, n, envs.obs_dim), np.float32), first=np.zeros((steps, n), bool),
                             actions=np.zeros((steps, n), np.int64), rewards=np.zeros((steps, n), np.float32),
                             ends=np.zeros((steps, n), bool), policy=np.zeros((steps, n, envs.n_actions), np.float32),
+                            own=np.zeros((steps, n, envs.n_actions), np.float32),
                             values=np.zeros((steps, n), np.float32), log_p=np.zeros((steps, n), np.float32),
                             state=(np.concatenate([g.h for g in groups]), np.concatenate([g.m for g in groups])))
                 changed = moved = 0
@@ -580,7 +591,7 @@ def train(c, out, agent=None):
                         if c['act'] == 'network':
                             action = (own + rng.gumbel(size=own.shape)).argmax(1)
                         action = np.where(rng.random(g.n) < careless[g.columns], rng.integers(envs.n_actions, size=g.n), action)
-                        for name, value_ in (('obs', g.obs), ('first', g.first), ('actions', action), ('policy', policy), ('values', value),
+                        for name, value_ in (('obs', g.obs), ('first', g.first), ('actions', action), ('policy', policy), ('own', own), ('values', value),
                                              ('log_p', np.take_along_axis(drawn_from, action[:, None], 1)[:, 0])):
                             roll[name][t, g.columns] = value_
                         _, g.h, g.m = state
@@ -656,7 +667,7 @@ def draw(replay, picks):
     """Whole game columns from recent rollouts, joined side by side. picks: pairs (rollout, game)."""
     picks = [(replay[r], i) for r, i in picks]
     join = lambda key: torch.stack([r[key][:, i] for r, i in picks], 1)
-    batch = {key: join(key) for key in ('obs', 'first', 'actions', 'rewards', 'ends', 'policy', 'log_p', 'advantages', 'returns')}
+    batch = {key: join(key) for key in picks[0][0] if key not in ('state', 'values')}
     batch['state'] = tuple(torch.stack([r['state'][k][i] for r, i in picks])[None] for k in (0, 1))
     return batch
 
