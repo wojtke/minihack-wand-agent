@@ -1,7 +1,9 @@
 """A learned model of the screen: what will the player see after this input?
 
 Used to look ahead before a move (planning.py). The model is learned only from the agent's own
-training games and knows only what the player has seen: it has no rules of NetHack in it.
+training games and knows only what the player has seen. Nobody has told it how a minotaur moves or when a zap hits. Written
+by hand is how a screen is read: which symbols are floor, wall, water or a door, that nobody goes through a door
+diagonally, what is in view, and that the shortest way is the best.
 
 It does not predict 21 x 79 characters. One input changes only a few things, and each of them has
 its own small network that looks only at what is near it, so that what was learned on one map can

@@ -26,6 +26,19 @@ KINDS = (('all', 'all 14 levels', BLUE), ('easypro', 'only Easy–Pro', ORANGE),
 LEVELS = [level for group in ('Easy-Pro', 'new maps', 'mirrored') for level in GROUPS[group]]
 LANGUAGE = 'en'
 POLISH = {
+    '… without going round in circles': '… bez chodzenia w kółko',
+    '… a simple rule: to the wand, then to the stairs': '… prosta reguła: po różdżkę, potem do schodów',
+    '… rules with the learned model': '… reguły z wyuczonym modelem',
+    '… exact play in the learned model': '… dokładne rozwiązanie w modelu',
+    'rules with the learned model': 'reguły z wyuczonym modelem',
+    'exact play in the learned model': 'dokładne rozwiązanie w modelu',
+    'trained on Easy–Pro': 'trening na Easy–Pro',
+    'trained on all 14 levels': 'trening na 14 poziomach',
+    '10k': '10 tys.', '100k': '100 tys.', '1M': '1 mln',
+    '1M more moves of ordinary training on all levels': '1 mln kroków zwykłego treningu na 14 poziomach',
+    '1M moves of learning from the planner': '1 mln kroków uczenia się od planisty',
+    'its planner': 'jego planista',
+    'turns looked ahead': 'tury w przód',
     'all 14 levels': 'wszystkie 14 poziomów', 'only Easy–Pro': 'tylko Easy–Pro', 'without River': 'bez River', 'without Peek': 'bez Peek',
     'the ten new kinds of maps': 'dziesięć nowych rodzajów map', 'million moves': 'mln kroków', 'games won': 'wygrane gry',
     'games won in training': 'wygrane gry w treningu', 'agent alone': 'sam agent', 'planning': 'planowanie', 'rule': 'reguła',
@@ -50,6 +63,7 @@ POLISH = {
     'squares per turn': 'pola na turę', 'moves of the awake minotaur': 'ruch obudzonego minotaura',
     'critic of the agent': 'krytyk agenta', 'imagined games in the learned model': 'wyobrażone gry w wyuczonym modelu',
     'error of the forecast with a minotaur near (rewards still to come)': 'błąd prognozy, gdy minotaur jest blisko (suma przyszłych nagród)',
+    'with the wand in hand': 'z różdżką w ręku', 'the best move: a step': 'najlepszy ruch: krok', 'a zap': 'strzał', 'without the wand: the race to it': 'bez różdżki: wyścig do niej',
     'moves to win': 'kroki do\nwygranej', 'player': 'gracz', 'wand': 'różdżka', 'minotaur': 'minotaur', 'stairs': 'schody', 'wall': 'ściana', 'water': 'woda'}
 
 
@@ -137,32 +151,75 @@ def shares(path, block=1_000_000):
     return out
 
 
-def planning(plt, runs, kind='all'):
-    """One row per level: the agent alone, with the rule, with imagined games, with copies of the real game."""
-    players = (('none', 'agent alone', BLUE, 'o'), ('rule', 'rule: walk to the wand, then to the stairs', AQUA, 'o'),
-               ('model', 'planning in the learned model', ORANGE, 'o'), ('real', 'planning in copies of the real game', INK, '|'))
-    data = {name: found(runs / ('real' if name == 'real' else 'planning') / f'{kind}-s*-{name}.json') for name, *_ in players}
-    if not data['none'] or not data['model']:
+# The players, each with one thing more than the one before (make_queue.py: Queue.ladder): label, colour, its evaluations.
+LADDER = dict(alone=('agent alone', BLUE, 'generalization/{}-s*/eval.json'),
+              none=('… without going round in circles', BLUE, 'ladder/{}-s*-none.json'),
+              rule=('… a simple rule: to the wand, then to the stairs', AQUA, 'ladder/{}-s*-rule.json'),
+              rules=('… rules with the learned model', YELLOW, 'ladder/{}-s*-rules.json'),
+              solver=('… exact play in the learned model', ORANGE, 'planning/{}-s*-solver.json'))
+AGENTS = (('easypro', 'trained on Easy–Pro'), ('all', 'trained on all 14 levels'))
+SEVEN = ['Pro', 'Arena', 'Ring', 'River', 'Peek4', 'Peek6', 'Horde2']   # STUDY of make_queue.py
+
+
+def dots(axis, points, color, label=None, marker='o'):
+    """points: (y, one value per training seed); a dot for the mean, a thin line from the worst to the best seed."""
+    points = [(y, r) for y, r in points if r]
+    if points:
+        axis.hlines([y for y, _ in points], [min(r) for _, r in points], [max(r) for _, r in points], color=color, linewidth=1.2, alpha=0.5)
+        axis.plot([np.mean(r) for _, r in points], [y for y, _ in points], marker, color=color, label=label, markersize=7,
+                  markeredgecolor='white', markeredgewidth=0.8)
+
+
+def player(runs, name, kind):
+    return found(runs / LADDER[name][2].format(kind))
+
+
+def ladder(plt, runs):
+    """What does every part of the planner add? Mean over the ten new kinds of maps, for both kinds of agents."""
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 0.3 * len(LADDER) + 0.7), sharey=True, gridspec_kw=dict(wspace=0.12))
+    drawn = False
+    for axis, (kind, title) in zip(axes, AGENTS):
+        for y, (name, (_, color, _)) in enumerate(LADDER.items()):
+            data = player(runs, name, kind)
+            if data:
+                values, drawn = rates(data, GROUPS['new maps']), True
+                dots(axis, [(-y, values)], color)
+                axis.annotate(f'{np.mean(values):.0f}%', (max(values), -y), xytext=(6, 0), textcoords='offset points', va='center', fontsize=8.5, color=INK)
+        axis.set_title(say(title))
+        axis.set_yticks([-y for y in range(len(LADDER))], [say(label) for label, *_ in LADDER.values()])
+        axis.tick_params(axis='y', labelcolor=INK)
+        axis.grid(axis='y', visible=False)
+        axis.set_ylim(0.5 - len(LADDER), 0.5)
+        axis.set_xlabel(say('games won'))
+        percent(axis, 'x')
+        axis.set_xlim(-2, 112)
+    return figure if drawn else None
+
+
+def planning(plt, runs):
+    """One row per level: the agent alone, rules with the learned model, exact play in it."""
+    players = 'alone', 'rules', 'solver'
+    if not any(player(runs, 'solver', kind) for kind, _ in AGENTS):
         return None
-    levels = [level for level in LEVELS if all(level in run for run in data['none'].values())]
-    figure, axis = plt.subplots(figsize=(6.6, 0.27 * len(levels) + 0.9))
-    where = {}
-    for i, level in enumerate(levels):   # a gap between the groups of levels
-        where[level] = -i - 0.6 * sum(level not in GROUPS[g] and i > max(map(levels.index, set(GROUPS[g]) & set(levels)), default=99)
-                                      for g in GROUPS)
-    for name, label, color, marker in players:
-        rows = [(where[level], rates(data[name], [level])) for level in levels if data[name]]
-        rows = [(y, r) for y, r in rows if r]
-        if rows:
-            axis.hlines([y for y, _ in rows], [min(r) for _, r in rows], [max(r) for _, r in rows], color=color, linewidth=1.2, alpha=0.5)
-            axis.plot([np.mean(r) for _, r in rows], [y for y, _ in rows], marker, color=color, label=say(label), markersize=11 if marker == '|' else 7,
-                      markeredgecolor=color if marker == '|' else 'white', markeredgewidth=2 if marker == '|' else 0.8)
-    axis.set_yticks(list(where.values()), list(where))
-    axis.tick_params(axis='y', labelcolor=INK)
-    axis.grid(axis='y', visible=False)
-    axis.set_xlabel(say('games won'))
-    percent(axis, 'x')
-    axis.legend(loc='lower center', bbox_to_anchor=(0.45, 1.0), ncols=2)
+    where, y = {}, 0
+    for group in ('Easy-Pro', 'new maps', 'mirrored'):   # a gap between the groups of levels
+        for level in GROUPS[group]:
+            where[level] = y
+            y -= 1
+        y -= 0.6
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 0.25 * len(where) + 0.9), sharey=True, gridspec_kw=dict(wspace=0.08))
+    for axis, (kind, title) in zip(axes, AGENTS):
+        for name in players:
+            data = player(runs, name, kind)
+            dots(axis, [(where[level], rates(data, [level])) for level in where if data and all(level in run for run in data.values())],
+                 LADDER[name][1], say(LADDER[name][0].removeprefix('… ')))
+        axis.set_title(say(title))
+        axis.set_yticks(list(where.values()), list(where))
+        axis.tick_params(axis='y', labelcolor=INK)
+        axis.grid(axis='y', visible=False)
+        axis.set_xlabel(say('games won'))
+        percent(axis, 'x')
+    figure.legend(*axes[1].get_legend_handles_labels(), loc='lower center', bbox_to_anchor=(0.5, 0.95), ncols=3)
     return figure
 
 
@@ -177,15 +234,15 @@ def ending(game):
     return 4 if game['end_status'] != 'DEATH' else 3 if 'ray' in game.get('killer', '') else 2
 
 
-def endings(plt, runs, kind='all'):
-    """How the games end, with and without planning, and how long the won ones take."""
-    players = (('none', 'agent alone'), ('rule', 'rule'), ('model', 'planning'))
+def endings(plt, runs):
+    """How the games on the new maps end, and how long the won ones take. (The evaluations of the trainings do not say how a game ended.)"""
+    players = 'none', 'rules', 'solver'
     figure, axes = plt.subplots(1, 2, figsize=(6.6, 1.5), sharey=True, gridspec_kw=dict(wspace=0.38))
     drawn = False
-    for axis, (group, title) in zip(axes, (('Easy-Pro', 'Easy, Medium, Hard, Pro'), ('new maps', say('the ten new kinds of maps')))):
-        for y, (name, _) in enumerate(players):
-            files = sorted((runs / 'planning').glob(f'{kind}-s*-{name}.json'))
-            games = [g for f in files for level, row in json.loads(f.read_text())['levels'].items() if level in GROUPS[group] for g in row['episodes']]
+    for axis, (kind, title) in zip(axes, AGENTS):
+        for y, name in enumerate(players):
+            files = sorted(runs.glob(LADDER[name][2].format(kind)))
+            games = [g for f in files for level, row in json.loads(f.read_text())['levels'].items() if level in GROUPS['new maps'] for g in row['episodes']]
             if not games:
                 continue
             share, left, drawn = 100 * np.bincount([ending(g) for g in games], minlength=len(ENDINGS)) / len(games), 0, True
@@ -198,8 +255,8 @@ def endings(plt, runs, kind='all'):
             moves = np.median([g['steps'] for g in games if g['success']] or [np.nan])
             axis.annotate(f'{moves:.0f}', (103, -y), va='center', fontsize=8.5, color=INK, annotation_clip=False)
         axis.annotate(say('moves to win'), (103, 0.5), va='bottom', fontsize=8, color=GRAY, annotation_clip=False)
-        axis.set_title(title)
-        axis.set_yticks([-y for y in range(len(players))], [say(label) for _, label in players])
+        axis.set_title(say(title))
+        axis.set_yticks([-y for y in range(len(players))], [say('agent alone' if name == 'none' else LADDER[name][0].removeprefix('… ')) for name in players])
         axis.tick_params(axis='y', labelcolor=INK)
         axis.grid(visible=False)
         axis.spines['bottom'].set_visible(False)
@@ -211,23 +268,16 @@ def endings(plt, runs, kind='all'):
 
 
 def more(plt, runs):
-    """What does more processor time bring: ordinary training, learning from the planner, or MuZero?"""
-    # The first row is the plain agent, as in the other rows; planning/...-none.json also breaks loops.
-    rows = (('after 30M moves', 'generalization/all-s*/eval.json', 'planning/all-s*-model.json'),
-            ('30M more moves of the same training', 'more/all-s*/eval.json', None),
-            ('learning from the planner', 'apprentice-eval/all-s*-alone.json', 'apprentice-eval/all-s*-planning.json'),
-            ('MuZero, 10M moves', 'muzero-eval/all-s*-0.json', 'muzero-eval/all-s*-16.json'))
-    data = [(say(label), *(found(runs / f) if f else {} for f in files)) for label, *files in rows]
-    data = [row for row in data if row[1]]
-    if len(data) < 2:
+    """Can the agent take over what its planner does? One million more moves: ordinary training against learning from the planner."""
+    rows = (('agent alone', 'generalization/easypro-s*/eval.json', BLUE), ('1M more moves of ordinary training on all levels', 'control/easypro-s*/eval.json', BLUE),
+            ('1M moves of learning from the planner', 'apprentice-eval/easypro-s*-alone.json', AQUA), ('its planner', LADDER['solver'][2].format('easypro'), ORANGE))
+    data = [(say(label), found(runs / f), color) for label, f, color in rows]
+    if not data[2][1]:
         return None
-    figure, axes = plt.subplots(1, 2, figsize=(6.6, 0.36 * len(data) + 1.0), sharey=True)
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 0.32 * len(data) + 0.8), sharey=True, gridspec_kw=dict(wspace=0.12))
     for axis, (group, title) in zip(axes, (('Easy-Pro', 'Easy, Medium, Hard, Pro'), ('new maps', say('the ten new kinds of maps')))):
-        for k, (color, label) in enumerate(((BLUE, 'without looking ahead'), (ORANGE, 'with planning (MuZero: with its search)')), 1):
-            points = [(-i, rates(row[k], GROUPS[group])) for i, row in enumerate(data) if row[k]]
-            axis.hlines([y for y, _ in points], [min(r) for _, r in points], [max(r) for _, r in points], color=color, linewidth=1.2, alpha=0.5)
-            axis.plot([np.mean(r) for _, r in points], [y for y, _ in points], 'o', color=color, label=say(label), markersize=7,
-                      markeredgecolor='white', markeredgewidth=0.8)
+        for i, (_, evaluations, color) in enumerate(data):
+            dots(axis, [(-i, rates(evaluations, GROUPS[group]) if evaluations else [])], color)
         axis.set_title(title)
         axis.set_yticks([-i for i in range(len(data))], [row[0] for row in data])
         axis.tick_params(axis='y', labelcolor=INK)
@@ -235,73 +285,58 @@ def more(plt, runs):
         axis.set_ylim(0.5 - len(data), 0.5)
         axis.set_xlabel(say('games won'))
         percent(axis, 'x')
-    figure.legend(*axes[0].get_legend_handles_labels(), loc='lower center', bbox_to_anchor=(0.5, 0.98), ncols=2)
     return figure
 
 
-def study(axis, runs, xs, files, levels, color, label):
+def study(axis, xs, files, levels, color, label):
     """One line: the mean win rate on `levels` for every x; files: x -> evaluations, one per training seed."""
     data = {x: found(files(x)) for x in xs}
     seeds = sorted(set.intersection(*(set(d) for d in data.values()))) if all(data.values()) else []
-    if not seeds:
-        return False
-    line(axis, range(len(xs)), [[rates({s: data[x][s]}, levels)[0] for x in xs] for s in seeds], color, say(label))
-    return True
-
-
-def imagination(plt, runs):
-    """How many imagined games, and how far ahead?"""
-    levels = ['Pro', 'Arena', 'Ring', 'River', 'Peek4', 'Peek6', 'Horde2']
-    usual = runs / 'planning' / 'all-s*-model.json'
-    figure, axes = plt.subplots(1, 2, figsize=(5.6, 2.5), sharey=True)
-    drawn = False
-    for axis, name, xs, normal, title in ((axes[0], 'copies', (1, 4, 16), 4, 'imagined games per plan'),
-                                          (axes[1], 'horizon', (5, 15, 30, 60), 30, 'steps looked ahead')):
-        files = lambda x: usual if x == normal else runs / 'study-imagination' / f'all-s*-{name}{x}.json'
-        drawn |= study(axis, runs, xs, files, levels, ORANGE, 'planning')
-        alone = [rates({s: r}, levels)[0] for s, r in found(runs / 'planning' / 'all-s*-none.json').items()]
-        if alone:
-            axis.axhline(np.mean(alone), color=BLUE, linewidth=1.4)
-            axis.annotate(say('agent alone'), (0, np.mean(alone)), xytext=(2, -11), textcoords='offset points', color=GRAY, fontsize=8.5)
-        axis.set_xticks(range(len(xs)), xs)
-        axis.set_xlabel(say(title))
-        percent(axis)
-    axes[0].set_ylabel(say('games won, mean of 7 levels'))
-    return figure if drawn else None
+    if seeds:
+        line(axis, range(len(xs)), [[rates({s: data[x][s]}, levels)[0] for x in xs] for s in seeds], color, say(label))
+    return bool(seeds)
 
 
 def lessons(plt, runs):
-    """How much does the model have to know?"""
-    levels = ['Pro', 'Arena', 'Ring', 'River', 'Peek4', 'Peek6', 'Horde2']
-    figure, axis = plt.subplots(figsize=(3.2, 2.5))
-    files = lambda x: runs / 'planning' / 'all-s*-model.json' if x == '1M' else runs / 'study-lessons' / f'all-s*-{x}.json'
-    if not study(axis, runs, ('10k', '100k', '1M'), files, levels, ORANGE, 'planning'):
+    """How much must the model know, and what is it worth to look further ahead?"""
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.5), sharey=True, gridspec_kw=dict(wspace=0.08))
+    moves, turns = ('0k', '10k', '100k', '1000k'), (1, 2, 4, 8, 16, 32, 100)
+    drawn = [study(axes[0], moves, lambda x: runs / 'study-lessons' / f'easypro-s*-{name}-{x}.json', SEVEN, LADDER[name][1], LADDER[name][0].removeprefix('… '))
+             for name in ('rules', 'solver')]
+    deep = lambda x: runs / 'study-lessons' / 'easypro-s*-solver-1000k.json' if x == 100 else runs / 'study-depth' / f'easypro-s*-depth{x}.json'
+    drawn.append(study(axes[1], turns, deep, SEVEN, ORANGE, LADDER['solver'][0].removeprefix('… ')))
+    if not any(drawn):
         return None
-    alone = [rates({s: r}, levels)[0] for s, r in found(runs / 'planning' / 'all-s*-none.json').items()]
-    axis.axhline(np.mean(alone), color=BLUE, linewidth=1.4)
-    axis.annotate(say('agent alone'), (0, np.mean(alone)), xytext=(2, -11), textcoords='offset points', color=GRAY, fontsize=8.5)
-    axis.set_xticks(range(3), ('10 000', '100 000', '1 000 000'))
-    axis.set_xlabel(say('moves from which the model was learned'))
-    axis.set_ylabel(say('games won, mean of 7 levels'))
-    percent(axis)
+    alone = rates(player(runs, 'alone', 'easypro'), SEVEN)
+    for axis, ticks, title in ((axes[0], ('0', say('10k'), say('100k'), say('1M')), 'moves from which the model was learned'), (axes[1], turns, 'turns looked ahead')):
+        axis.axhline(np.mean(alone), color=BLUE, linewidth=1.4)
+        axis.set_xticks(range(len(ticks)), ticks)
+        axis.set_xlabel(say(title))
+        percent(axis)
+    axes[1].annotate(say('agent alone'), (6, np.mean(alone)), xytext=(0, -11), textcoords='offset points', ha='right', color=GRAY, fontsize=8.5)
+    axes[0].set_ylabel(say('games won, mean of 7 levels'))
+    figure.legend(*axes[0].get_legend_handles_labels(), loc='lower center', bbox_to_anchor=(0.5, 0.9), ncols=2)
     return figure
 
 
 def race(plt, runs):
     """Arena: who reaches the wand first?"""
-    starts = range(-2, 5)
-    figure, axis = plt.subplots(figsize=(4.4, 2.6))
-    drawn = False
-    for name, label, color in (('none', 'agent alone', BLUE), ('model', 'planning', ORANGE), ('rule', 'rule', AQUA)):
-        data = found(runs / 'study-race' / f'all-s*-{name}.json')
-        if data:
-            line(axis, list(starts), [[rates({s: r}, [f'Arena:race={x}'])[0] for x in starts] for s, r in data.items()], color, say(label))
-            drawn = True
-    axis.set_xticks(list(starts), [f'{x:+d}' if x else '0' for x in starts])
-    axis.set_xlabel(say('spare turns of the player in the race to the wand'))
-    axis.set_ylabel(say('games won'))
-    percent(axis)
-    axis.legend(loc='upper left', bbox_to_anchor=(1.01, 1.0))
+    starts, drawn = range(-2, 5), False
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.4), sharey=True, gridspec_kw=dict(wspace=0.08))
+    for axis, (kind, title) in zip(axes, AGENTS):
+        for name in ('none', 'rules', 'solver'):
+            data = found(runs / 'study-race' / f'{kind}-s*-{name}.json')
+            if data:
+                line(axis, list(starts), [[rates({s: r}, [f'Arena:race={x}'])[0] for x in starts] for s, r in data.items()], LADDER[name][1],
+                     say('agent alone' if name == 'none' else LADDER[name][0].removeprefix('… ')))
+                drawn = True
+        axis.set_title(say(title))
+        axis.set_xticks(list(starts), [f'{x:+d}' if x else '0' for x in starts])
+        axis.set_xlabel(say('spare turns of the player in the race to the wand'))
+        percent(axis)
+    axes[0].set_ylabel(say('games won'))
+    if drawn:
+        figure.legend(*axes[1].get_legend_handles_labels(), loc='lower center', bbox_to_anchor=(0.5, 0.95), ncols=3)
     return figure if drawn else None
 
 
@@ -447,9 +482,66 @@ def kinds(plt, runs, seed=400_000_000):
     return figure
 
 
+def worth(plt, runs, level='ArenaPillars', seed=400_000_003):
+    """The exact play of solver.py on one map: from which squares does the player win, and what should they do there?"""
+    from matplotlib.colors import LinearSegmentedColormap
+    from wand_agent import screen_model as sm
+    from wand_agent.maps import FLOOR, WATER, map_for
+    from wand_agent.solver import Duel, Physics
+    files = sorted((runs / 'models').glob('all-s*.npz')) or sorted((runs / 'dev').glob('model-all-*.npz'))[-1:]   # the newest trial
+    if not files:
+        return None
+    spec = map_for(level, seed)
+    h, w = spec.grid.shape
+    terrain = np.full((sm.H, sm.W), sm.WALL)
+    terrain[1:h + 1, 1:w + 1] = np.where(spec.grid == FLOOR, sm.FLOOR, np.where(spec.grid == WATER, sm.WATER, sm.WALL))
+    ways, at = sm.Ways(terrain), lambda place: (place[0] + 1, place[1] + 1)
+    wand, stairs, minotaur = at(spec.wand), at(spec.stairs), at(spec.monsters[0][1])
+    duel, m = Duel(Physics(sm.ScreenModel.load(files[0])), terrain, ways, (stairs,), wand, more=False), int(ways.index[minotaur[1], minotaur[0]])
+    duel.without_wand()
+    left, right, top, bottom = ways.x.min() - 1.5, ways.x.max() + 1.5, ways.y.min() - 1.5, ways.y.max() + 1.5
+    figure, axes = plt.subplots(2, 1, figsize=(6.6, 2 * 6.2 / (right - left) * (bottom - top) + 0.6), gridspec_kw=dict(hspace=0.14))
+    colors = LinearSegmentedColormap.from_list('worth', ['#ffffff', '#dbe9fb', '#a9cdf5', '#74aeec'])
+    for axis, armed, title in zip(axes, (True, False), ('with the wand in hand', 'without the wand: the race to it')):
+        value = (duel.armed if armed else duel.unarmed)[:, m]
+        picture = np.full((sm.H, sm.W), np.nan)
+        picture[ways.y, ways.x] = value
+        axis.imshow(np.where(terrain == sm.WALL, 1, np.nan), cmap='Greys', vmin=0, vmax=2, interpolation='nearest')
+        shown = axis.imshow(picture, cmap=colors, vmin=0, vmax=1, interpolation='nearest')
+        steps, zaps = [], []
+        for i in range(len(ways.x)):
+            if i == m or value[i] < 0.02:
+                continue
+            what, hit = duel.moves(i, m, 0, armed)
+            what[8:16] *= duel.shots(i) * (hit > 0.05)
+            best = int(what.argmax())
+            if best < 16:
+                (steps if best < 8 else zaps).append((ways.x[i], ways.y[i], *sm.MOVES[best % 8]))
+        for rows, color in ((steps, INK), (zaps, '#c2410c')):
+            if rows:
+                x, y, dx, dy = np.array(rows, float).T
+                long = 0.62 / np.hypot(dx, dy)
+                axis.quiver(x - dx * long / 2, y - dy * long / 2, dx * long, dy * long, color=color, angles='xy', scale_units='xy', scale=1,
+                            width=0.0016, headwidth=5, headlength=5, headaxislength=4.4)
+        for (name, color, marker, points), place in zip(SIGNS, (at(spec.start), wand, minotaur, stairs)):
+            if not armed or name in ('minotaur', 'stairs'):
+                axis.plot(*place, marker, color=color, markersize=points, markeredgecolor='white', markeredgewidth=0.8, linestyle='none', label=say(name))
+        axis.set_xlim(left, right)
+        axis.set_ylim(bottom, top)
+        axis.set_title(say(title))
+        axis.set_axis_off()
+    bar = figure.colorbar(shown, ax=axes, fraction=0.02, pad=0.015, ticks=(0, 0.5, 1))
+    bar.ax.set_yticklabels(['0%', '50%', '100%'])
+    bar.outline.set_visible(False)
+    for color, name in ((INK, 'the best move: a step'), ('#c2410c', 'a zap')):
+        axis.plot([], [], marker=r'$\rightarrow$', color=color, markersize=9, linestyle='none', label=say(name))
+    figure.legend(*axis.get_legend_handles_labels(), loc='lower center', bbox_to_anchor=(0.47, 0.035), ncols=6, handletextpad=0.2, columnspacing=1.2)
+    return figure
+
+
 SIGNS = (('player', BLUE, 'o', 6.5), ('wand', ORANGE, '*', 10), ('minotaur', INK, '^', 7), ('stairs', AQUA, 's', 6))
 
-FIGURES = dict(kinds=kinds, learning=learning, planning=planning, endings=endings, more=more, imagination=imagination, lessons=lessons,
+FIGURES = dict(kinds=kinds, worth=worth, learning=learning, ladder=ladder, planning=planning, endings=endings, more=more, lessons=lessons,
                race=race, maps=maps, judges=judges, rules=rules, forecast=forecast)
 
 

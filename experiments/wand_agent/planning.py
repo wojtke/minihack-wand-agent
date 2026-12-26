@@ -1,7 +1,14 @@
-"""Looking ahead before a move: a trained agent that imagines a few plans and starts the best one.
+"""A player that looks ahead: a trained agent with a learned model of the screen (screen_model.py).
 
-At a decision the planner lists plans that make sense on the screen it sees, imagines each of them
-several times and compares the average results:
+There are three ways to use the same model:
+    exact play      (copies=0, solve=1) rules look for the wand; the race to it and the fight are solved exactly, by value
+                    iteration in the learned model (solver.py). The best one.
+    rules           (copies=0) the wand, the minotaur, the stairs: the order is written down, the model judges what is
+                    uncertain, one turn ahead (Dream.guide)
+    imagined games  (copies=4, horizon=30) the first version, see below
+
+With imagined games the planner lists at a decision the plans that make sense on the screen it sees, imagines each of them
+several times, compares the average results and starts the best one:
     agent   whatever the agent's own network would do
     rules   simple rules that use the learned model one turn ahead (Dream.guide)
     walk    go to a square: an object, the stairs, the edge of what has been seen, a few random squares
@@ -23,7 +30,7 @@ Where the imagined games come from:
     none:  the agent alone, with the same way of breaking loops (see choose).
 
 As a player for evaluate and the tools:
-    plan:agent=runs/x/latest.npz,model=runs/models/x.npz,copies=4,horizon=60
+    plan:agent=runs/x/latest.npz,model=runs/models/x.npz,copies=0,solve=1
 """
 # // START GENAI — Claude, 24.12.2026
 import json
