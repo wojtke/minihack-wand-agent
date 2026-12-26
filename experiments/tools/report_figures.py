@@ -345,7 +345,7 @@ def maps(plt, runs):
     counts = ('10', '100', '1000', 'all')
     files = lambda x: runs / 'generalization' / (f'maps{x}-s*' if x != 'all' else 'all-s*') / 'eval.json'
     figure, axis = plt.subplots(figsize=(4.4, 2.6))
-    drawn = [study(axis, runs, counts, files, GROUPS[group], color, label) for group, label, color in
+    drawn = [study(axis, counts, files, GROUPS[group], color, label) for group, label, color in
              (('Easy-Pro', 'Easy–Pro', BLUE), ('new maps', 'new kinds of maps', ORANGE))]
     axis.set_xticks(range(4), ('10', '100', '1000', say('whole pool')))
     axis.set_xlabel(say('training maps per level'))

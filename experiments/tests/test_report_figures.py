@@ -9,11 +9,14 @@ from unittest import mock
 import numpy as np
 
 from tools import report_figures as figures
+from wand_agent.screen_model import ScreenModel
 
 
 def made_up_results(runs, games=40, seeds=(1, 2, 3)):
     """A results folder with invented numbers, only to test the drawing."""
     rng = np.random.default_rng(0)
+    (runs / 'models').mkdir(parents=True)
+    ScreenModel().save(runs / 'models' / 'all-s1.npz')
 
     def evaluation(path, chance, levels=figures.LEVELS):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -23,17 +26,15 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
                 for level in levels}
         path.write_text(json.dumps(dict(levels=rows)))
     for s in seeds:
-        for k, name in enumerate(('none', 'rule', 'model', 'real')):
-            evaluation(runs / ('real' if name == 'real' else 'planning') / f'all-s{s}-{name}.json', 0.2 + 0.18 * k)
-            if name != 'real':
-                evaluation(runs / 'study-race' / f'all-s{s}-{name}.json', 0.2 + 0.18 * k, [f'Arena:race={r}' for r in range(-2, 5)])
-        for label, chance in dict(copies1=0.4, copies16=0.65, horizon5=0.3, horizon15=0.45, horizon60=0.6).items():
-            evaluation(runs / 'study-imagination' / f'all-s{s}-{label}.json', chance)
-        for path, chance in {f'more/all-s{s}/eval': 0.3, f'apprentice-eval/all-s{s}-alone': 0.5, f'apprentice-eval/all-s{s}-planning': 0.6,
-                             f'muzero-eval/all-s{s}-0': 0.25, f'muzero-eval/all-s{s}-16': 0.22}.items():
+        for kind in 'easypro', 'all':
+            for k, name in enumerate(('none', 'rule', 'rules', 'solver')):
+                evaluation(runs / ('planning' if name == 'solver' else 'ladder') / f'{kind}-s{s}-{name}.json', 0.2 + 0.18 * k)
+                if name != 'rule':
+                    evaluation(runs / 'study-race' / f'{kind}-s{s}-{name}.json', 0.2 + 0.18 * k, [f'Arena:race={r}' for r in range(-2, 5)])
+        for path, chance in {f'control/easypro-s{s}/eval': 0.3, f'apprentice-eval/easypro-s{s}-alone': 0.5,
+                             **{f'study-lessons/easypro-s{s}-{name}-{moves}': 0.1 * k for name in ('rules', 'solver') for k, moves in enumerate(('0k', '10k', '100k', '1000k'), 3)},
+                             **{f'study-depth/easypro-s{s}-depth{n}': 0.3 + 0.01 * n for n in (1, 2, 4, 8, 16, 32)}}.items():
             evaluation(runs / f'{path}.json', chance)
-        evaluation(runs / 'study-lessons' / f'all-s{s}-10k.json', 0.3)
-        evaluation(runs / 'study-lessons' / f'all-s{s}-100k.json', 0.5)
         for name, chance in dict(maps10=0.2, maps100=0.4, maps1000=0.6, all=0.7).items():
             evaluation(runs / 'generalization' / f'{name}-s{s}' / 'eval.json', chance)
         for kind, _, _ in figures.KINDS:
@@ -44,6 +45,8 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
                     level = str(rng.choice(figures.LEVELS[:14]))
                     file.write(json.dumps(dict(global_step=step, level=level, success=bool(rng.random() < step / 6e6))) + '\n')
                 file.write('{"global_step": 50')   # a run in progress
+            if not (folder / 'eval.json').exists():
+                evaluation(folder / 'eval.json', 0.3)
         for name in 'judge', 'physics', 'truth':
             (runs / name).mkdir(exist_ok=True)
         ray = {k: dict(cases=50, real=float(rng.uniform(0.3, 0.9)), model=0.6, rule=0.6) for k in range(1, 14)}
