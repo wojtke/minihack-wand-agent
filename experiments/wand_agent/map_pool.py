@@ -23,25 +23,23 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .native import MAP_LEVEL_NAMES
+from .native import LEVEL_NAME, MAP_LEVEL_NAMES
 
 _static = None
 _ready = {}   # (level, seed, mirror) -> compiled map, see prepare()
 
 
-def compile_levels(texts):
-    """Compiled levels (bytes) of MiniHack des-file texts whose level is called "mylevel"."""
+def compile_levels(texts, source='a generated map'):
+    """Compiled levels (bytes) of the texts of MiniHack des-files. source: named when there is an error."""
     from minihack.base import HACKDIR
     with TemporaryDirectory(prefix='wand-lev-') as folder:
         names = [f'm{i}' for i in range(len(texts))]
         for name, text in zip(names, texts):
-            if 'MAZE: "mylevel"' not in text:
-                raise ValueError('Expected a level called "mylevel"')
-            Path(folder, name + '.des').write_text(text.replace('MAZE: "mylevel"', f'MAZE: "{name}"', 1))
+            Path(folder, name + '.des').write_text(LEVEL_NAME.sub(rf'\1"{name}"', text, count=1))
         done = subprocess.run([os.path.join(HACKDIR, 'lev_comp'), *(name + '.des' for name in names)],
                               cwd=folder, capture_output=True, text=True)
         if done.returncode:
-            raise RuntimeError(f'Level compiler: {done.stderr[-500:]}')
+            raise RuntimeError(f'The level compiler does not accept {source}: {(done.stderr + done.stdout)[-500:]}')
         return [Path(folder, name + '.lev').read_bytes() for name in names]
 
 

@@ -1,0 +1,19 @@
+# Hard without light: the player sees only the squares next to them.
+MAZE: "mylevel", ' '
+FLAGS:hardfloor
+INIT_MAP: solidfill,' '
+GEOMETRY:center,center
+MAP
+|---------------------------|
+|...........................|
+|.....|---------------------|
+|.....|
+|.....|
+|-----|
+ENDMAP
+REGION:(0,0,28,5),unlit,"ordinary"
+$room = selection:fillrect (1,2,5,4)
+BRANCH:(1,2,5,4),(0,0,0,0)
+OBJECT:('/',"death"),rndcoord($room),blessed
+MONSTER:('H',"minotaur"),(26,1)
+STAIR:(27,1),down

@@ -1,0 +1,29 @@
+# Two rooms joined by a dark corridor, with a closed door, an open one and a gap; the minotaur sleeps in the second room, which is dark.
+MAZE: "mylevel", ' '
+FLAGS:hardfloor
+INIT_MAP: solidfill,' '
+GEOMETRY:center,center
+MAP
+----------          -----------
+|........|          |.........|
+|........+###       |.........|
+|........|  #  #####|.........|
+|........|  #  #   #+.........|
+|........|  ####   #|.........|
+|........|    #    #|.........|
+-----.----    #    #-----.-----
+     #        #    #     #
+     ##########    #######
+ENDMAP
+REGION:(0,0,9,7),lit,"ordinary"
+REGION:(20,0,30,7),unlit,"ordinary"
+DOOR:closed,(9,2)
+DOOR:open,(20,4)
+DOOR:nodoor,(5,7)
+DOOR:broken,(25,7)
+$first = selection:fillrect (1,1,8,6)
+$second = selection:fillrect (22,1,29,6)
+BRANCH:(1,1,8,6),(0,0,0,0)
+OBJECT:('/',"death"),rndcoord($first),blessed
+MONSTER:('H',"minotaur"),rndcoord($second),asleep
+STAIR:(29,1),down

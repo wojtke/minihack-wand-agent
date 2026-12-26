@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from nle import nethack
 
-from .native import OBSERVATIONS, MiniHackEnv
+from .native import LEVEL_NAME, OBSERVATIONS, MiniHackEnv
 
 FLOOR, STONE, WATER = '.', ' ', '}'
 ACTIONS = tuple(nethack.CompassDirection) + (nethack.Command.PICKUP, nethack.Command.ZAP,
@@ -63,7 +63,7 @@ class MapSpec:
 
 @dataclass
 class LevelFile:
-    """A level written by somebody else, as a MiniHack des-file (the level must be called "mylevel").
+    """A level written by somebody else, as a MiniHack des-file.
 
     The file fixes the map; the game seed decides everything the file leaves to chance and the dice."""
     path: str
@@ -75,9 +75,10 @@ class LevelFile:
         return Path(self.path).stem
 
     def to_des(self):
-        text = Path(self.path).read_text()
-        if '"mylevel"' not in text:
-            raise ValueError(f'{self.path}: MiniHack only loads a level called "mylevel" (first line: MAZE: "mylevel", ...)')
+        """The text of the file; whatever the level is called, MiniHack only loads one called "mylevel"."""
+        text, found = LEVEL_NAME.subn(r'\1"mylevel"', Path(self.path).read_text(), count=1)
+        if not found:
+            raise ValueError(f'{self.path}: no level in this file (a line like MAZE: "mylevel", \' \' or LEVEL: "mylevel")')
         return text
 
 
@@ -87,11 +88,15 @@ def monster_symbol(name):
 
 def make_env(spec, pixels=False):
     keys = OBSERVATIONS + (('pixel',) if pixels else ())
+    level = spec.to_des()   # before the change of folder: the path of a level file may be a relative one
+    if isinstance(spec, LevelFile):   # MiniHack ignores errors of the level compiler and plays some other level instead
+        from .map_pool import compile_levels
+        compile_levels([level], spec.path)
     with TemporaryDirectory(prefix='wand-level-') as directory, chdir(directory):
         # Built directly: gym.make would take max_episode_steps for its own TimeLimit and
         # leave NLE's internal limit at MiniHack's default of 250.
         from minihack import MiniHackSkill
-        return MiniHackEnv(MiniHackSkill(des_file=spec.to_des(), actions=ACTIONS, observation_keys=keys,
+        return MiniHackEnv(MiniHackSkill(des_file=level, actions=ACTIONS, observation_keys=keys,
                                          max_episode_steps=spec.horizon, autopickup=getattr(spec, 'autopickup', False)))
 
 

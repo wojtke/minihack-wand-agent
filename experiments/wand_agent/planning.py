@@ -34,11 +34,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .features import PublicMemory, layout
+from .features import MONSTER, OBJECT, PublicMemory, layout
 from .native import KEYS
-from .screen_model import (DIRECTION, FAR, FIRE, MOVES, NO_PROMPT, NO_WAY, PICKUP, REACH, STAIRS, WAND, WHICH_WAND, ZAP, H, W, Dream,
-                           Guesses, Places, Root, Scenes, ScreenModel, Tracker, Ways, approach, choose, edge_of_known, follow,
-                           in_sight, look_around, monsters_in_view, steps_to)
+from .screen_model import (AWKWARD, CLOSED, DIRECTION, DOOR, FAR, FIRE, FLOOR, MOVES, NO_PROMPT, NO_WAY, PICKUP, REACH, STAIRS, WALL,
+                           WAND, WHICH_WAND, ZAP, H, W, Dream, Guesses, Places, Root, Scenes, ScreenModel, Tracker, Ways, approach,
+                           choose, door_moves, edge_of_known, follow, in_sight, is_dark, look_around, monsters_in_view, steps_to)
 from .solver import LITTLE, MANY, SWEEPS, Duel, Physics
 
 # What training pays besides the game's own reward; the agent's critic counts in these units.
@@ -47,11 +47,14 @@ AGENT, RULES, WALK, STEP, SHOT = range(5)
 KINDS = ('agent', 'rules', 'walk', 'step', 'zap')
 SEARCH_HORIZON = 100   # steps looked ahead at most while the wand or the stairs have not been found
 ASKED = np.array([NO_PROMPT, WHICH_WAND, DIRECTION])   # what the game asks before the three inputs of a zap
+HIDING = MONSTER | OBJECT   # symbols that hide what is under them
 
 
 class Plan:
-    def __init__(self, kind, target=None, field=None, key=0):
-        self.kind, self.target, self.field, self.key = kind, target, field, key
+    """field, shut: for walks the steps to the target from every square and the moves that are refused (Player.read_map)."""
+
+    def __init__(self, kind, target=None, field=None, key=0, shut=None):
+        self.kind, self.target, self.field, self.key, self.shut = kind, target, field, key, shut
 
     def __repr__(self):
         return KINDS[self.kind] + (f' to {self.target}' if self.kind == WALK else f' {KEYS[self.key]}' if self.kind > WALK else '')
@@ -66,6 +69,8 @@ class Execution:
         self.which = np.asarray(rows)
         blank = np.full((H, W), FAR, np.int32)
         self.fields = np.stack([blank if p.field is None else p.field for p in plans])
+        free = np.zeros((H, W, 8), bool)
+        self.shut = np.stack([free if p.shut is None else p.shut for p in plans]) if any(p.shut is not None for p in plans) else None
         self.busy = self.kind >= WALK   # rows whose plan is not finished
         self.t = 0
 
@@ -88,7 +93,7 @@ class Execution:
         self.busy &= ~single
         r = np.nonzero(self.busy & (self.kind == WALK) & (s.mode == NO_PROMPT))[0]
         if len(r):
-            step, there, stuck = follow(s, r, self.fields[self.which[r]])
+            step, there, stuck = follow(s, r, self.fields[self.which[r]], shut=None if self.shut is None else self.shut[self.which[r]])
             item = s.object_at(s.x[:, None], s.y[:, None])[r, 0]
             out[r] = np.where(there, np.where(item, PICKUP, out[r]), np.where(stuck, out[r], step))
             self.busy[r[there | stuck]] = False
@@ -209,6 +214,10 @@ class Player:
         self.time = self.execution = self.known = self.goal = self.ways = self.terrain = None
         self.hidden, self.kills = [], env.kills
         self.looked = np.zeros((H, W), bool)   # squares that have been in plain sight, see Places
+        self.dark = False      # has the level places without light?
+        self.scene = self.walk = self.shut = self.center = None   # walk, shut: the map for walking, see read_map
+        self.doors, self.refused = np.zeros((H, W), bool), set()  # where doors are; (x, y, direction) of steps that the game refused
+        self.push = False      # walk over traps and boulders? Only when there is no way round them
         self.age = 0   # moves since the last decision
         self.luck = None     # seed of the guesses where the hidden thing is, the same for the whole game
         self.peeking = False # is the walk under way one to look into the unknown?
@@ -230,10 +239,14 @@ class Player:
             self.tracker.use(self.env.memory, PublicMemory.mode(raw), passed)
         match = self.tracker.update(places, passed)
         self.awake |= any(old != new for old, new in match.items())
-        self.time = now
+        self.time, last = now, self.scene
         self.scene = Scenes.of_screen(raw, self.env.memory, self.tracker)
+        self.read_map(raw, last, passed)
         if pace is not None and self.missing() is not None:
-            look_around(self.looked, self.scene)
+            if not self.dark and is_dark(raw['glyphs'], int(self.scene.x[0]), int(self.scene.y[0])):
+                self.dark, been = True, np.pad(self.env.memory.visits > 0, 1)   # until now only what was next to us is sure
+                self.looked = np.any([been[1 + dy:H + 1 + dy, 1 + dx:W + 1 + dx] for dx, dy in MOVES], 0)
+            look_around(self.looked, self.scene, raw['glyphs'] if self.dark else None)
         if pace is None or not passed:
             return
         for place in set(places) - set(match.values()):   # a monster that comes into view is one that we had lost
@@ -278,10 +291,53 @@ class Player:
             return None if (s.present & s.is_wand)[0].any() else WAND
         return None if s.exits[0].any() else STAIRS
 
+    def read_map(self, raw, last, passed):
+        """The map for walking, which is not quite what the player sees (scene.terrain): a closed door opens when somebody walks
+        into it; traps and boulders are in the way as long as there is a way round them; nobody goes through a door
+        diagonally; and a step that the game has refused once it will refuse again, whatever the reason is.
+        last: the scene before the last input, passed: has that input taken time?"""
+        glyphs, s, memory = raw['glyphs'], self.scene, self.env.memory
+        here, key = (int(s.x[0]), int(s.y[0])), memory.previous_action
+        self.doors = np.where(HIDING[glyphs], self.doors, DOOR[glyphs]) if DOOR[glyphs].any() or self.doors.any() else self.doors
+        if last is not None and not passed and key is not None and key < 8 and last.mode[0] == s.mode[0] == NO_PROMPT and here == (int(last.x[0]), int(last.y[0])):
+            x, y = here + MOVES[key]
+            if 0 <= x < W and 0 <= y < H and self.walk[y, x] == FLOOR and not any(((v.mx == x) & (v.my == y) & v.alive).any() for v in (last, s)):
+                self.refused.add((*here, key))
+        self.shut, awkward = door_moves(self.doors, self.refused), AWKWARD[glyphs]
+        self.walk = s.terrain[0]
+        if awkward.any() or CLOSED[glyphs].any():
+            self.walk = np.where(CLOSED[glyphs] | awkward & self.push, FLOOR, np.where(awkward, WALL, s.terrain[0])).astype(np.int8)
+            self.walk[here[1], here[0]] = FLOOR
+            if awkward.any() and not self.push and self.no_way():
+                self.push = True
+                self.read_map(raw, None, passed)
+
+    def reach(self):
+        """Steps from here to every square."""
+        return steps_to(self.walk, (int(self.scene.x[0]), int(self.scene.y[0])), self.shut)
+
+    def no_way(self):
+        """Is there no way to anything that we want: the wand, then the stairs, or a place where they may be?"""
+        s, reach = self.scene, self.reach()
+        there, x, y = (s.exits, s.ex, s.ey) if s.wand[0] else (s.present & s.is_wand, s.ox, s.oy)
+        if (reach[y[there], x[there]] < FAR).any():
+            return False
+        places = Places(self.walk, self.looked) if self.missing() is not None else ()
+        return not len(places) or not (reach[places.entry[:, 1], places.entry[:, 0]] < FAR).any()
+
     def known_ways(self):
-        if self.ways is None or not np.array_equal(self.terrain, self.scene.terrain[0]):
-            self.terrain = self.scene.terrain[0]
-            self.ways = Ways(self.terrain)
+        """Ways on the map for walking; on a large map only its part around the player."""
+        walk = self.walk
+        if np.count_nonzero(walk == FLOOR) > MANY:
+            here = int(self.scene.x[0]), int(self.scene.y[0])
+            if self.center is None or max(abs(here[0] - self.center[0]), abs(here[1] - self.center[1])) > 3:
+                self.center = here
+            steps = steps_to(walk, self.center, self.shut)
+            if steps[here[1], here[0]] > 6:
+                self.center, steps = here, self.reach()
+            walk = np.where((walk == FLOOR) & (steps >= np.sort(steps[walk == FLOOR])[MANY // 2]), WALL, walk).astype(np.int8)
+        if self.ways is None or not np.array_equal(self.terrain, walk) or not np.array_equal(self.ways.shut, self.shut):
+            self.terrain, self.ways = walk, Ways(walk, self.shut)
         return self.ways
 
     def threat(self):
@@ -425,7 +481,7 @@ class PlanningAgent:
     def prepare(self, p, logits, value):
         """Everything known now, from which the imagined games start."""
         guesses = self.guesses(p)
-        p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits, value, p.hidden, guesses, p.env.kills > 0)
+        p.root = Root(p.scene, p.env.raw, p.env.memory, p.env.elapsed, p.state, logits, value, p.hidden, guesses, p.env.kills > 0, p.walk, p.shut)
         if p.peeking and (guesses is None or p.goal not in guesses.entries()):   # there is nothing left to see
             p.execution, p.goal, p.peeking = None, None, False
         return p.root
@@ -459,10 +515,10 @@ class PlanningAgent:
         what = p.missing() if self.pace is not None and self.search else None
         if what is None or what == STAIRS and p.threat():
             return None
-        places = Places(p.scene.terrain[0], p.looked)
+        places = Places(p.walk, p.looked)
         if not len(places):
             return None
-        reach = steps_to(p.scene.terrain[0], (int(p.scene.x[0]), int(p.scene.y[0])))
+        reach = p.reach()
         steps = reach[places.entry[:, 1], places.entry[:, 0]]
         chance = self.source.place_chance(places) * (steps < FAR)
         if not chance.sum():
@@ -470,22 +526,21 @@ class PlanningAgent:
         # The same draws at every decision of a game: new ones each time would send the player to and fro.
         if p.luck is None:
             p.luck = int(p.rng.integers(2**31))
-        return Guesses(what, places, chance, p.known_ways(), self.search + self.again, np.random.default_rng(p.luck), self.search)
+        return Guesses(what, places, chance, p.known_ways(), self.search + self.again, np.random.default_rng(p.luck), self.search, p.shut)
 
     def rule(self, p):
         """Walk to a wand in view, or to the stairs once a monster was killed; else the agent."""
         s = p.scene
-        x, y, terrain = int(s.x[0]), int(s.y[0]), s.terrain[0]
         if not s.wand[0]:
             goals = [(int(a), int(b)) for a, b, on, wand in zip(s.ox[0], s.oy[0], s.present[0], s.is_wand[0]) if on and wand]
         else:
             goals = [(int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on and p.env.kills]
-        reach = steps_to(terrain, (x, y))
+        reach = p.reach()
         goals = [g for g in goals if reach[g[1], g[0]] < FAR]
         if not goals:
             return Plan(AGENT)
         goal = min(goals, key=lambda g: reach[g[1], g[0]])
-        return Plan(WALK, goal, steps_to(terrain, goal))
+        return Plan(WALK, goal, steps_to(p.walk, goal, p.shut), shut=p.shut)
 
     def solved(self, p):
         """The best move against the monsters that are known, on the known map (solver.py). None: there are none, the wand has
@@ -500,9 +555,9 @@ class PlanningAgent:
         if self.physics is None or not monsters or here == n or n > MANY or not s.wand[0] and not wands:
             return None
         exits = tuple((int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on)
-        what = ways, exits, wands[0] if wands else None, not exits and len(Places(s.terrain[0], p.looked)) > 0
+        what = ways, exits, wands[0] if wands else None, not exits and len(Places(p.walk, p.looked)) > 0, self.sweeps, p.dark
         if p.duel is None or p.duel_of[0] is not ways or p.duel_of[1:] != what[1:]:
-            p.duel, p.duel_of = Duel(self.physics, s.terrain[0], *what, sweeps=self.sweeps), what
+            p.duel, p.duel_of = Duel(self.physics, s.terrain[0], *what), what
         worth, target = [], np.zeros(8)
         for places, still, moved in monsters:
             squares, count = np.unique(ways.index[places[:, 1], places[:, 0]], return_counts=True)
@@ -527,6 +582,9 @@ class PlanningAgent:
 
     def by_rules(self, p):
         """The next move by the rules (Dream.guide), as a plan."""
+        x, y = int(p.scene.x[0]), int(p.scene.y[0])
+        if not p.scene.wand[0] and p.root.guesses is None and p.root.wand_way[y, x] >= FAR and p.root.exit_way[y, x] < FAR:
+            return Plan(WALK, field=p.root.exit_way, shut=p.shut)   # there is no wand to be had; perhaps we get past the monsters
         game, none = Dream(self.source, self.policy, [p.root], np.zeros(1, int), p.rng), -1
         key = int(game.guide(np.array([none]), np.ones(1, bool))[0])
         if game.aiming[0]:
@@ -539,8 +597,7 @@ class PlanningAgent:
     def plans(self, p):
         """The plans worth imagining on this screen; the first one is always "as the agent"."""
         s = p.scene
-        x, y, terrain = int(s.x[0]), int(s.y[0]), s.terrain[0]
-        reach = steps_to(terrain, (x, y))
+        x, y, terrain, reach = int(s.x[0]), int(s.y[0]), p.walk, p.reach()
         monsters = [(int(a), int(b)) for a, b, on in zip(s.mx[0], s.my[0], s.alive[0]) if on]
         objects = [(int(a), int(b)) for a, b, on in zip(s.ox[0], s.oy[0], s.present[0]) if on][:4]
         exits = [(int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on]
@@ -562,7 +619,7 @@ class PlanningAgent:
         if p.walking():
             targets.append(p.goal)   # what we are doing now
         out = [Plan(AGENT)] + [Plan(RULES)] * (isinstance(self.source, ScreenModel) and self.rules)
-        out += [Plan(WALK, t, steps_to(terrain, t)) for t in dict.fromkeys(targets) if t not in monsters]
+        out += [Plan(WALK, t, steps_to(terrain, t, p.shut), shut=p.shut) for t in dict.fromkeys(targets) if t not in monsters]
         if p.threat():
             for key, (dx, dy) in enumerate(MOVES):
                 if reach[min(max(y + dy, 0), H - 1), min(max(x + dx, 0), W - 1)] == 1 and (x + dx, y + dy) not in monsters:

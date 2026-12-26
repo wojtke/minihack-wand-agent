@@ -1,0 +1,25 @@
+# Nothing to fight with and nobody to fight: a winding corridor to the stairs, water beside it.
+MAZE: "mylevel", ' '
+FLAGS:hardfloor
+INIT_MAP: solidfill,' '
+GEOMETRY:center,center
+MAP
+----------------------
+|....................|
+|.}}}}}}}}}}}}}}}}}}.|
+|.}----------------}.|
+|.}|..............|}.|
+|.}|.------------.|}.|
+|.}|............|.|}.|
+|.}------------.|.|}.|
+|.}}}}}}}}}}}}|...|}.|
+|............}-----}.|
+|-----------.}}}}}}}.|
+|.....................
+|---------------------
+ENDMAP
+REGION:(0,0,21,12),lit,"ordinary"
+REPLACE_TERRAIN:(2,2,2,2),'}','.',100%
+REPLACE_TERRAIN:(3,3,3,6),'|','.',100%
+BRANCH:(1,9,1,9),(0,0,0,0)
+STAIR:(4,6),down

@@ -28,7 +28,7 @@ SOME = 6            # a monster goes to one of its so many likeliest squares
 UNSEEN = 0.9        # the monster is dead, but the stairs have not been found: worth so much
 PRICE = 0.01        # a zap costs one of the few charges of the wand
 LITTLE = 0.05       # a zap that hits less often is a zap at nobody: not allowed, not even to let a turn pass
-MANY = 800          # squares: on a larger map the tables take too long
+MANY = 800          # squares: on a larger map the tables take too long, and only the part around the player counts
 
 TURNED = np.stack([turn(np.array([dx]), np.array([dy]), PATCH)[0] for swap in (0, 1) for dx, dy in
                    ([(2, 1), (2, -1), (-2, 1), (-2, -1)] if not swap else [(1, 2), (1, -2), (-1, 2), (-1, -2)])])   # [8, 25, 2]
@@ -109,12 +109,13 @@ class Physics:
 
 class Duel:
     """Values of all situations on one map. exits, wand: (x, y) of what has been seen; wand: None when it is in hand already.
-    more: is there anything left to look at? The stairs may be there. sweeps: turns looked ahead."""
+    more: is there anything left to look at? The stairs may be there. sweeps: turns looked ahead. dark: without light, squares that
+    have not been seen are no obstacle for a ray; elsewhere they would be in view if they were free."""
 
-    def __init__(self, physics, terrain, ways, exits=(), wand=None, more=True, sweeps=SWEEPS):
+    def __init__(self, physics, terrain, ways, exits=(), wand=None, more=True, sweeps=SWEEPS, dark=False):
         self.physics, self.ways, self.sweeps, n = physics, ways, sweeps, len(ways.x)
         self.n, x, y = n, ways.x, ways.y
-        self.next = np.stack([ways.index[np.clip(y + dy, 0, H - 1), np.clip(x + dx, 0, W - 1)] for dx, dy in MOVES], 1)      # [n, 8], n: blocked
+        self.next = ways.next                                                                    # [n, 8], n: blocked
         self.exits = np.array([i for i in (int(ways.index[b, a]) for a, b in exits) if i < n], int)
         self.wand = None if wand is None or ways.index[wand[1], wand[0]] == n else int(ways.index[wand[1], wand[0]])
         self.chance, goes = physics.habits.moves(terrain, ways)
@@ -130,7 +131,7 @@ class Duel:
         gx, gy = x[:, None, None] + MOVES[:, :1] * k, y[:, None, None] + MOVES[:, 1:] * k
         inside = (gx >= 0) & (gx < W) & (gy >= 0) & (gy < H)
         ground = np.where(inside, terrain[np.clip(gy, 0, H - 1), np.clip(gx, 0, W - 1)], UNKNOWN)
-        blocked = (ground == WALL) | (ground == UNKNOWN)
+        blocked = (ground == WALL) | (ground == UNKNOWN) & (not dark)
         self.way = np.where(blocked.any(2), blocked.argmax(2), REACH)                            # [n, 8] free squares before the wall
         code = np.full((3, 3), 0)
         code[MOVES[:, 1] + 1, MOVES[:, 0] + 1] = np.arange(8)

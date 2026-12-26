@@ -1,0 +1,38 @@
+# A store room: the wand among other things, boulders in the way, several monsters, two wands that do not kill.
+MAZE: "mylevel", ' '
+FLAGS:hardfloor
+INIT_MAP: solidfill,' '
+GEOMETRY:center,center
+MAP
+-------------------------
+|......|................|
+|......|................|
+|......+................|
+|......|................|
+|......|................|
+|------|................|
+       |................|
+       ------------------
+ENDMAP
+REGION:(0,0,24,8),lit,"ordinary"
+DOOR:closed,(7,3)
+$store = selection:fillrect (1,1,6,5)
+$hall = selection:fillrect (10,1,23,7)
+BRANCH:(1,1,2,5),(0,0,0,0)
+OBJECT:('/',"death"),rndcoord($store),blessed
+OBJECT:('/',"digging"),rndcoord($hall)
+OBJECT:'!',rndcoord($store)
+OBJECT:'?',rndcoord($store)
+OBJECT:'*',rndcoord($store)
+OBJECT:'*',rndcoord($store)
+OBJECT:'(',rndcoord($store)
+OBJECT:'[',rndcoord($store)
+OBJECT:'%',rndcoord($store)
+OBJECT:('`',"boulder"),rndcoord($hall)
+OBJECT:('`',"boulder"),rndcoord($hall)
+OBJECT:('`',"boulder"),rndcoord($hall)
+OBJECT:('`',"boulder"),rndcoord($hall)
+MONSTER:('H',"minotaur"),rndcoord($hall)
+MONSTER:('a',"soldier ant"),rndcoord($hall)
+MONSTER:('O',"ogre"),rndcoord($hall)
+STAIR:(23,4),down

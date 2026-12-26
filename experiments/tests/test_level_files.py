@@ -36,11 +36,14 @@ class LevelFileTests(unittest.TestCase):
                 env.close()
         np.testing.assert_array_equal(*screens)
 
-    def test_wrong_level_name_is_explained(self):
+    def test_files_that_are_no_levels_are_explained(self):
         with tempfile.TemporaryDirectory() as folder:
-            Path(folder, 'x.des').write_text('MAZE: "other", \' \'\n')
-            with self.assertRaisesRegex(ValueError, 'mylevel'):
+            Path(folder, 'x.des').write_text('Hello\n')
+            with self.assertRaisesRegex(ValueError, 'no level'):
                 LevelFile(f'{folder}/x.des').to_des()
+            Path(folder, 'y.des').write_text(map_for('Arena', 1).to_des() + 'TRAP:"a trap that nobody knows",(3,3)\n')
+            with self.assertRaisesRegex(RuntimeError, 'y.des.*line .*nobody knows'):   # MiniHack would play another level
+                AgentEnv(LevelFile(f'{folder}/y.des'))
 
     def test_evaluate_command_plays_files(self):
         with tempfile.TemporaryDirectory() as folder:

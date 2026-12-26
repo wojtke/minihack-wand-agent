@@ -52,7 +52,7 @@ from nle import nethack
 
 from .features import MONSTER, PublicMemory
 from .map_pool import MapPool, compile_levels, install, prepared
-from .native import HORIZONS, KEYS, MAP_LEVEL_NAMES, make_env, text
+from .native import HORIZONS, KEYS, MAP_LEVEL_NAMES, make_by_name, make_env, text
 from .terminal import FinalObservation
 
 DIRECTIONS = 'kljhunby'
@@ -88,6 +88,8 @@ class AgentEnv:
         if self.map_level:   # a generated level: every reset(seed) builds the map of that seed
             from .maps import make_env as make_map_env, map_for
             self.native = FinalObservation(make_map_env(map_for(level, 0, mirror_maps)))
+        elif isinstance(level, str) and level.startswith('MiniHack-'):   # by the name of the environment
+            self.native = FinalObservation(make_by_name(level))
         elif isinstance(level, str):
             self.native = FinalObservation(make_env(level))
             assert self.native.unwrapped._max_episode_steps == HORIZONS[level]

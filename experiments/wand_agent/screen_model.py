@@ -31,10 +31,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from nle import nethack
 from torch import nn
 from torch.nn import functional as F
 
-from .features import DIM, MESSAGE_BUCKETS, MONSTER, OBJECT, PublicMemory, encode_message
+from .features import DIM, MESSAGE_BUCKETS, MONSTER, PublicMemory, encode_message
 from .native import KEYS, text
 
 H, W = 21, 79
@@ -74,14 +75,32 @@ def hp_bin(fraction):
     return np.ceil(np.clip(fraction, 0, 1) * HP_BINS - 1e-6).astype(int)
 
 
-def terrain_of(chars, entities):
+def _symbols():
+    """For every symbol of the game (nle.nethack glyph): what kind of ground is it, is it a door, is it in the way? The numbers
+    are those of NetHack's defsym.h. The characters alone do not tell: an open door looks like a wall, a tree like a corridor."""
+    first, ground = nethack.GLYPH_CMAP_OFF, np.full(nethack.MAX_GLYPH + 1, FLOOR, np.int8)     # also under monsters and objects
+    ground[first] = UNKNOWN
+    ground[first + 1:first + 12] = WALL
+    ground[first + 15:first + 19] = WALL                   # closed doors, iron bars, trees
+    ground[first + 37:first + 39] = WALL                   # raised drawbridges
+    ground[first + np.array([32, 34, 41])] = WATER         # and lava
+    door, closed, awkward, light, dim = (np.zeros(len(ground), bool) for _ in range(5))
+    door[first + 13:first + 17] = True                     # nobody goes through a door diagonally, unless it is broken
+    closed[first + 15:first + 17] = True                   # opens when somebody walks into it
+    awkward[first + 42:first + 64] = True                  # traps
+    boulder = next(i for i in range(nethack.NUM_OBJECTS) if nethack.OBJ_NAME(nethack.objclass(i)) == 'boulder')
+    ground[nethack.GLYPH_OBJ_OFF + boulder], awkward[nethack.GLYPH_OBJ_OFF + boulder] = WALL, True
+    light[first + np.array([19, 22])] = True               # floor in view and lit corridors
+    dim[first + np.array([20, 21])] = True                 # floor that is remembered, not seen, and dark corridors
+    return ground, door, closed, awkward, light, dim
+
+
+GROUND, DOOR, CLOSED, AWKWARD, LIGHT, DIM_FLOOR = _symbols()
+
+
+def terrain_of(glyphs):
     """Class of every square; under the player, a monster or an object we assume floor."""
-    out = np.full((H, W), FLOOR, np.int8)
-    out[chars == ord(' ')] = UNKNOWN
-    out[(chars == ord('|')) | (chars == ord('-'))] = WALL
-    out[chars == ord('}')] = WATER
-    out[entities] = FLOOR
-    return out
+    return GROUND[glyphs]
 
 
 class Tracker:
@@ -153,13 +172,12 @@ class Scenes:
     @classmethod
     def of_screen(cls, raw, memory, tracker):
         """The single situation of a real screen and the agent's own memory of the game."""
-        chars, glyphs = raw['chars'], raw['glyphs']
         x, y = map(int, raw['blstats'][:2])
-        entities = MONSTER[glyphs] | OBJECT[glyphs]
-        entities[y, x] = True
         near = lambda points: sorted(points, key=lambda p: ((p[0] - x) ** 2 + (p[1] - y) ** 2, p[1] - y, p[0] - x))
         monsters = near(monsters_in_view(raw))[:MAX_MONSTERS]
-        objects, exits = near(memory.objects)[:MAX_OBJECTS], near(memory.exits)[:MAX_EXITS]
+        objects, exits = near(memory.objects), near(memory.exits)[:MAX_EXITS]
+        wands = [p for p in objects if wand_seen(raw, p, memory)]          # they stay when there is not enough room for all objects
+        objects = near(wands[:MAX_OBJECTS] + [p for p in objects if p not in wands][:max(0, MAX_OBJECTS - len(wands))])
         hp, maximum = map(float, raw['blstats'][[10, 11]])
 
         def column(points, k, size):
@@ -167,7 +185,7 @@ class Scenes:
 
         def filled(values, size, kind=bool):
             return np.array([list(values) + [0] * (size - len(values))], kind)
-        return cls(terrain_of(chars, entities)[None], map=np.zeros(1, int), x=np.array([x]), y=np.array([y]),
+        return cls(terrain_of(raw['glyphs'])[None], map=np.zeros(1, int), x=np.array([x]), y=np.array([y]),
                    hp=np.array([hp / max(1., maximum)]), mode=np.array([PublicMemory.mode(raw)]),
                    command=np.array([{None: 0, 'z': 1, 'f': 2}[memory.command]]),
                    wand=np.array([has_wand(raw)]), zaps=np.array([tracker.zaps]), empty=np.array([tracker.empty]),
@@ -176,7 +194,7 @@ class Scenes:
                    still=filled(tracker.codes(monsters), MAX_MONSTERS, int),
                    ox=column(objects, 0, MAX_OBJECTS), oy=column(objects, 1, MAX_OBJECTS),
                    present=filled([1] * len(objects), MAX_OBJECTS),
-                   is_wand=filled([wand_seen(raw, p, memory) for p in objects], MAX_OBJECTS),
+                   is_wand=filled([p in wands for p in objects], MAX_OBJECTS),
                    ex=column(exits, 0, MAX_EXITS), ey=column(exits, 1, MAX_EXITS),
                    exits=filled([1] * len(exits), MAX_EXITS))
 
@@ -266,16 +284,19 @@ def in_sight(s, row, x, y, dark=False, sure=False):
 
 
 class Ways:
-    """Walking distances between all known floor squares of one map, in 8 directions."""
+    """Walking distances between all known floor squares of one map, in 8 directions. shut: see door_moves."""
 
-    def __init__(self, terrain):
-        self.y, self.x = np.nonzero(terrain == FLOOR)
+    def __init__(self, terrain, shut=None):
+        self.shut, (self.y, self.x) = shut, np.nonzero(terrain == FLOOR)
         n = len(self.y)
         self.index = np.full((H, W), n)                        # n: not a floor square
         self.index[self.y, self.x] = np.arange(n)
         wide = np.full((H + 2, W + 2), n)
         wide[1:-1, 1:-1] = self.index
         near = np.stack([wide[self.y + 1 + dy, self.x + 1 + dx] for dx, dy in MOVES])   # [8, n] neighbours
+        if shut is not None:
+            near[shut[self.y, self.x].T] = n
+        self.next = near.T                                     # [n, 8], n: no way there
         self.steps = np.full((n + 1, n + 1), NO_WAY, np.uint8)
         edge = np.zeros((n + 1, n), bool)                      # [square, start]: reached in exactly d steps
         edge[np.arange(n), np.arange(n)] = True
@@ -316,8 +337,26 @@ PATIENCE = 0.95    # a thing found one turn later is worth so much less
 MISS = 0.6         # what a missed zap is still worth to somebody who can zap again: the wand holds only a few charges
 
 
-def steps_to(terrain, target):
-    """[21, 79] steps from every seen square to the target, 8 directions, floor only (FAR: no way)."""
+BACK = (2, 3, 0, 1, 6, 7, 4, 5)   # the opposite of every one of MOVES
+
+
+def door_moves(doors, refused=()):
+    """[21, 79, 8] moves that the game refuses, None if there are none: diagonal ones into and out of doors [21, 79], and those
+    that it has refused before: (x, y, which of MOVES)."""
+    if not refused and not doors.any():
+        return None
+    shut = np.zeros((H + 2, W + 2, 8), bool)               # with a border: the neighbours of a door are always inside
+    y, x = np.nonzero(doors)
+    for k in range(4, 8):
+        shut[y + 1, x + 1, k] = shut[y + 1 - MOVES[k][1], x + 1 - MOVES[k][0], k] = True
+    shut = shut[1:-1, 1:-1]
+    for x, y, k in refused:
+        shut[y, x, k] = True
+    return shut
+
+
+def steps_to(terrain, target, shut=None):
+    """[21, 79] steps from every seen square to the target, 8 directions, floor only (FAR: no way). shut: see door_moves."""
     wide = W + 2
     ground = np.full((H + 2, wide), False)
     ground[1:-1, 1:-1] = terrain == FLOOR
@@ -325,34 +364,51 @@ def steps_to(terrain, target):
     start = (target[1] + 1) * wide + target[0] + 1
     distance[start] = 0
     queue = [start]
-    around = (-wide, 1, wide, -1, 1 - wide, 1 + wide, wide - 1, -1 - wide)
+    around = (-wide, 1, wide, -1, 1 - wide, 1 + wide, wide - 1, -1 - wide)      # MOVES
+    if shut is not None:
+        closed = np.pad(shut, ((1, 1), (1, 1), (0, 0))).reshape(-1, 8)[:, list(BACK)].tolist()   # [other][k]: is the move back from it refused?
     for square in queue:
         d = distance[square] + 1
-        for step in around:
+        for k, step in enumerate(around):
             other = square + step
-            if open_[other] and distance[other] == FAR:
+            if open_[other] and distance[other] == FAR and (shut is None or not closed[other][k]):
                 distance[other] = d
                 queue.append(other)
     return np.array(distance, np.int32).reshape(H + 2, wide)[1:-1, 1:-1]
 
 
-def follow(s, rows, field, which=None):
-    """Walking in the scenes `rows` down the distance fields field[which] [n, H, W] -> (input, arrived, no way on)."""
+def follow(s, rows, field, which=None, shut=None):
+    """Walking in the scenes `rows` down the distance fields field[which] [n, H, W] -> (input, arrived, no way on).
+    shut: door_moves of every row, or None."""
     x, y, k = s.x[rows], s.y[rows], np.arange(len(rows)) if which is None else which
     nx, ny = np.clip(x[:, None] + MOVES[:, 0], 0, W - 1), np.clip(y[:, None] + MOVES[:, 1], 0, H - 1)
     ahead = field[k[:, None], ny, nx]
     taken = (s.alive[rows][:, None] & (s.mx[rows][:, None] == nx[..., None]) & (s.my[rows][:, None] == ny[..., None])).any(-1)
-    ahead = np.where(taken, FAR, ahead)
+    ahead = np.where(taken if shut is None else taken | shut[np.arange(len(rows)), y, x], FAR, ahead)
     return ahead.argmin(1), field[k, y, x] == 0, ahead.min(1) >= FAR
 
 
-def look_around(looked, s):
+def is_dark(glyphs, x, y):
+    """Is there no light around the player? The floor two steps away in a straight line, with nothing in between, is in view
+    wherever there is light; is one of these squares only remembered?"""
+    wide = np.pad(glyphs, 2, constant_values=nethack.GLYPH_CMAP_OFF)
+    there, between = (wide[y + 2 + k * MOVES[:, 1], x + 2 + k * MOVES[:, 0]] for k in (2, 1))
+    return bool((DIM_FLOOR[there] & np.isin(GROUND[between], (FLOOR, WATER))).any())
+
+
+def look_around(looked, s, glyphs=None):
     """Mark in looked [H, W] every square that the player of scene s sees for sure. What is unknown there although
-    the player looked is rock: these levels are lit."""
+    the player looked is rock. That holds where there is light. glyphs: the screen of a level that has dark places; there only the
+    squares next to the player and those that lie beside lit ones have been looked at."""
     x0, y0 = int(s.x[0]), int(s.y[0])
     y, x = np.mgrid[0:H, max(0, x0 - 15):min(W, x0 + 16)]
     y, x = y.ravel(), x.ravel()
-    seen = in_sight(s, np.zeros(len(x), int), x, y, dark=True, sure=True)
+    seen = in_sight(s, np.zeros(len(x), int), x, y, sure=True)
+    if glyphs is not None:
+        lit = np.pad(LIGHT[glyphs], 1)
+        lit[max(0, y0):y0 + 3, max(0, x0):x0 + 3] = False  # squares next to the player are in view without light, too
+        beside = np.any([lit[1 + dy:H + 1 + dy, 1 + dx:W + 1 + dx] for dx, dy in MOVES], 0)
+        seen &= beside[y, x] | (np.maximum(np.abs(x - x0), np.abs(y - y0)) <= 1)
     looked[y[seen], x[seen]] = True
 
 
@@ -412,8 +468,8 @@ class Guesses:
     """The wand or the stairs have not been found: `count` places where they may be, drawn with the chances of the
     model. terrain: the map with all these places and the ways there as floor; fields: steps to each place on it."""
 
-    def __init__(self, what, places, chance, ways, count, rng, first=None):
-        """ways: Ways of the known map. first: so many of the guesses come first, spread over the places as evenly as all of them."""
+    def __init__(self, what, places, chance, ways, count, rng, first=None, shut=None):
+        """ways: Ways of the known map; shut: see door_moves. first: so many of the guesses come first, spread over the places as evenly as all of them."""
         self.what = what
         # Evenly spread draws: a place with chance 0.25 gets one or two of 6 guesses, never none by bad luck.
         pick = np.searchsorted(np.cumsum(chance), (rng.random() + np.arange(count)) / count * (1 - 1e-9) * chance.sum())
@@ -423,7 +479,7 @@ class Guesses:
         pick = np.concatenate([rng.permutation(pick[early]), rng.permutation(pick[~early])])
         self.x, self.y, self.entry = places.x[pick], places.y[pick], places.entry[pick]
         self.terrain = places.carve(np.unique(pick))
-        fields = {i: steps_to(self.terrain, (int(places.x[i]), int(places.y[i]))) for i in np.unique(pick)}
+        fields = {i: steps_to(self.terrain, (int(places.x[i]), int(places.y[i])), shut) for i in np.unique(pick)}
         self.fields = np.stack([fields[i] for i in pick])
         self.behind = self.fields[np.arange(count), self.entry[:, 1], self.entry[:, 0]]   # steps from the entry to the place
         self.order(places, chance, ways)
@@ -725,24 +781,25 @@ class ScreenModel(nn.Module):
 class Root:
     """What the planner knows about one real game right now; imagined games start here."""
 
-    def __init__(self, scene, raw, memory, elapsed, state, logits, values, hidden=(), guesses=None, killed=False):
+    def __init__(self, scene, raw, memory, elapsed, state, logits, values, hidden=(), guesses=None, killed=False, walk=None, shut=None):
         """state, logits, values: the agent's network after it saw this screen (state: None without memory).
         hidden: monsters out of sight, each with .places [guesses, 2] and .still; guesses: where the wand may be;
-        killed: the player has killed a monster in this game (training pays only for the first one)."""
+        killed: the player has killed a monster in this game (training pays only for the first one);
+        walk, shut: the map for walking and the moves that are refused, see Player.map (default: the scene's map, none)."""
         self.scene, self.elapsed, self.state, self.logits, self.values = scene, elapsed, state, logits, values
         self.killed = killed
         self.hidden, self.guesses = hidden, guesses
-        self.wand_way = self._way(scene, scene.ox, scene.oy, scene.present & scene.is_wand & ~scene.wand[:, None])
-        self.exit_way = self._way(scene, scene.ex, scene.ey, scene.exits)
+        self.walk, self.shut = scene.terrain[0] if walk is None else walk, shut
+        self.wand_way = self._way(scene.ox, scene.oy, scene.present & scene.is_wand & ~scene.wand[:, None])
+        self.exit_way = self._way(scene.ex, scene.ey, scene.exits)
         self.visits, self.on_item, self.text = memory.visits, memory.on_item, memory.text
         items = set(map(int, raw['inv_letters'][raw['inv_letters'] != 0]))
         self.items, self.inventory = len(items), np.array([ord(k) in items for k in KEYS], np.float32)
         self.message = encode_message(text(raw['message']))
 
-    @staticmethod
-    def _way(scene, x, y, there):
+    def _way(self, x, y, there):
         """Steps from every square to the closest of the things that are there."""
-        ways = [steps_to(scene.terrain[0], (int(a), int(b))) for a, b in zip(x[0, there[0]], y[0, there[0]])]
+        ways = [steps_to(self.walk, (int(a), int(b)), self.shut) for a, b in zip(x[0, there[0]], y[0, there[0]])]
         return np.min(ways, 0) if ways else np.full((H, W), FAR, np.int32)
 
 
@@ -788,6 +845,8 @@ class Dream:
         self.pace, self.ways, self.closed = np.cumsum(model.pace.numpy(), 1), {}, model.monster.enters.numpy() < 0.001
         self.searching, self.fetching, self.stairs, self.aiming = (np.zeros(self.n, bool) for _ in range(4))
         self.root = np.asarray(start).copy()
+        nothing = np.zeros((H, W, 8), bool)                                   # moves that are refused, by root
+        self.shut = np.stack([nothing if r.shut is None else r.shut for r in roots]) if any(r.shut is not None for r in roots) else None
         # The guessed places of all roots in one list. guess: the first one of the row's root; mine: the one where the
         # hidden thing is in this game; the map of the game has all guesses of the root as floor.
         self.guess, self.mine, guessed = np.zeros(self.n, int), np.zeros(self.n, int), [r.guesses for r in roots if r.guesses is not None]
@@ -997,7 +1056,7 @@ class Dream:
         r = np.nonzero((way >= 0) & ~asked)[0]
         if len(r):
             r = r[self.ways_to[way[r], s.y[r], s.x[r]] < FAR]
-            step, there, stuck = follow(s, r, self.ways_to, way[r])
+            step, there, stuck = follow(s, r, self.ways_to, way[r], None if self.shut is None else self.shut[self.root[r]])
             item = s.object_at(s.x[:, None], s.y[:, None])[r, 0]
             own[r] = np.where(there & item, PICKUP, np.where(there | stuck, own[r], step))
             armed[r[~there & ~stuck]] = False

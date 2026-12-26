@@ -6,6 +6,8 @@ Levels are evaluated in parallel processes; results do not depend on --workers.
 
 Levels from files (MiniHack des-files, e.g. a test set):
     python -m wand_agent.evaluate --model runs/x/latest.npz --level-files tests/*.des --horizon 400 --games 20 --out runs/test.json
+Other MiniHack environments by name:
+    python -m wand_agent.evaluate --model runs/x/latest.npz --levels MiniHack-Room-Dark-15x15-v0 --games 20 --out runs/room.json
 """
 import argparse
 import hashlib
@@ -14,6 +16,7 @@ import math
 import multiprocessing as mp
 from pathlib import Path
 
+import gymnasium as gym
 import torch
 
 from .agents import load_agent
@@ -31,6 +34,10 @@ def wilson(wins, games):
 
 
 def level_name(name):
+    if name.startswith('MiniHack-'):   # any environment by its name; only wins are comparable, rewards may be others
+        if name not in gym.registry:
+            raise argparse.ArgumentTypeError(f'no such environment: {name}')
+        return name
     if name.partition(':')[0] not in (MAP_LEVEL_NAMES if ':' in name else ALL_LEVELS):
         raise argparse.ArgumentTypeError(f'unknown level {name!r}; choose from {", ".join(ALL_LEVELS)}')
     return name
