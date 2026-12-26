@@ -23,9 +23,10 @@ Directions are turned and mirrored so that all eight look the same to the networ
 Scenes holds many situations as arrays, real or imagined; Dream plays many imagined games at once,
 with the agent's own network choosing the inputs.
 
-A monster behind a corner is not on the screen, but it is still there. Two things about it are assumed, not
-learned, because the games never show them: a monster is in view when the straight line to it is free
-(in_sight), and out of view it comes after the player on the shortest known way, at its learned speed (approach).
+A monster behind a corner is not on the screen, but it is still there. That it is in view when the straight line to it
+is free (in_sight) is assumed, not learned. Out of view it goes on moving as the network says that monsters move; the planner
+follows the chances (planning.Hidden). Only in imagined games it comes after the player on the shortest known way, at its
+learned speed (approach).
 """
 # // START GENAI — Claude, 24.12.2026
 import json
@@ -472,7 +473,7 @@ class Guesses:
 
     def __init__(self, what, places, chance, ways, count, rng, first=None, shut=None):
         """ways: Ways of the known map; shut: see door_moves. first: so many of the guesses come first, spread over the places as evenly as all of them."""
-        self.what = what
+        self.what, self.places, self.chance = what, places, chance
         # Evenly spread draws: a place with chance 0.25 gets one or two of 6 guesses, never none by bad luck.
         pick = np.searchsorted(np.cumsum(chance), (rng.random() + np.arange(count)) / count * (1 - 1e-9) * chance.sum())
         pick = np.minimum(pick, len(chance) - 1)
@@ -751,8 +752,13 @@ class ScreenModel(nn.Module):
         """Chance of every unseen place to hold the wand (or the stairs). They can be on any floor square, so what has to
         be learned is which unseen squares are floor. That holds on a new map too: until 25.12 the network learned where
         the wand lies, and on a kind of map it did not know it gave a whole unseen room less than one hidden corner."""
-        floor = self.place(torch.from_numpy(places.inputs()))[:, 0].sigmoid().numpy().astype(float)
+        floor = self.floor_chance(places)
         return floor / floor.sum()
+
+    @torch.inference_mode()
+    def floor_chance(self, places):
+        """The chance of every unseen place to be floor."""
+        return self.place(torch.from_numpy(places.inputs()))[:, 0].sigmoid().numpy().astype(float)
 
     def message_codes(self):
         """[N_MESSAGES, 64] text inputs of the agent for every known message."""

@@ -4,6 +4,7 @@ import itertools
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -14,8 +15,9 @@ from wand_agent.evaluate import outcome
 from wand_agent.features import MONSTER, encode_message, obs_dim
 from wand_agent.maps import MapSpec
 from wand_agent.native import text
-from wand_agent.planning import (AGENT, SHOT, STEP, WALK, Execution, Plan, Player, PlanningAgent, RealCopy, imagine, parse)
+from wand_agent.planning import (AGENT, SHOT, STEP, WALK, Execution, Hidden, Plan, Player, PlanningAgent, RealCopy, imagine, parse)
 from wand_agent.ppo import ActorCritic, save_model
+from wand_agent.solver import Physics
 from wand_agent.screen_model import (DARK_STEPS, FAR, FIRE, FLOOR, HP_BINS, MOVES, PATIENCE, PICKUP, PLACE_INPUTS, UNKNOWN, WALL, ZAP, H, W, Dream, GameRecord, Guesses,
                                      Places, Root, Scenes, ScreenModel, Tracker, Ways, approach, bounce_inputs, check, first_in_line,
                                      edge_of_known, fit, in_sight, learn, merge, monster_inputs, ray_inputs, steps_to, turn, yes_no_loss)
@@ -205,7 +207,27 @@ class LearningTests(unittest.TestCase):
         self.assertFalse(lessons['bounce'][1][-1])
 
 
-PACE = np.array([[0., 1., 0.]] * 5)   # every monster: one square per turn
+class Greedy:
+    """Every monster steps to the neighbouring square that is closest to the player as the crow flies."""
+
+    def after(self, terrain, px, py, mx, my):
+        steps = np.concatenate([[(0, 0)], MOVES])
+        x, y = mx[:, None] + steps[:, 0], my[:, None] + steps[:, 1]
+        far = (x - px) ** 2 + (y - py) ** 2 + 10000 * ((terrain[y, x] != FLOOR) | (far_from(x, y, px, py) == 0))
+        best = np.argsort(far, 1, kind='stable')[:, :6]
+        return np.eye(6)[np.zeros(len(mx), int)], np.take_along_axis(x, best, 1), np.take_along_axis(y, best, 1)
+
+
+def far_from(x, y, px, py):
+    return np.maximum(np.abs(x - px), np.abs(y - py))
+
+
+def learned(floor=lambda places: np.zeros(len(places)), wakes=0.1, asleep=0.):
+    """What the planner has learned, made up: how monsters move, how likely they wake, which unseen squares are floor."""
+    return SimpleNamespace(habits=Greedy(), wakes=wakes, asleep=np.full(5, asleep), model=SimpleNamespace(floor_chance=floor))
+
+
+LEARNED = learned()
 
 
 def corner():
@@ -262,12 +284,12 @@ class HiddenTests(unittest.TestCase):
         env = AgentEnv(corner(), text=True)
         env.reset(3)
         player, rng = Player(env, None), np.random.default_rng(0)
-        player.look(PACE, rng)
+        player.look(LEARNED, rng)
         self.assertEqual((int(player.scene.alive.sum()), len(player.hidden)), (1, 0))
         gaps = []
         for key in 'kkkh':                           # up into the room, then left, out of sight
             env.step('kljhunby,zf'.index(key))
-            player.look(PACE, rng)
+            player.look(LEARNED, rng)
             if player.scene.alive.any():
                 break
             self.assertEqual(len(player.hidden), 1)
@@ -279,14 +301,71 @@ class HiddenTests(unittest.TestCase):
         self.assertGreater(len(gaps), 2)
         self.assertLess(gaps[-1], gaps[0])
 
+    def follow(self, keys, rules):
+        """The player leaves the corridor of corner() and goes where the monster is not in view: what is believed after every turn."""
+        env = AgentEnv(corner(), text=True)
+        env.reset(3)
+        player, rng, out = Player(env, None), np.random.default_rng(0), []
+        player.look(rules, rng)
+        for key in keys:
+            env.step('kljhunby,zf'.index(key))
+            player.look(rules, rng)
+            if player.scene.alive.any():
+                break
+            out.append((player.hidden[0], player.hidden[0].belief.copy(), player.scene))
+        env.close()
+        return player, out
+
+    def test_the_chances_are_complete_and_never_on_empty_squares_in_view(self):
+        _, turns = self.follow('kkkh', LEARNED)
+        self.assertGreater(len(turns), 2)
+        for monster, belief, scene in turns:
+            self.assertAlmostEqual(belief.sum() + monster.asleep, 1)
+            y, x = np.nonzero(belief)
+            self.assertFalse((in_sight(scene, np.zeros(len(x), int), x, y) & (scene.terrain[0][y, x] == FLOOR)).any())
+
+    def test_a_sleeping_monster_stays_where_it_was(self):
+        player, turns = self.follow('kkk', learned(asleep=1., wakes=0.))
+        self.assertAlmostEqual(turns[-1][0].asleep, 1)
+        self.assertEqual({tuple(p) for p in turns[-1][0].places}, {turns[-1][0].last})
+
+    def test_a_monster_that_has_left_the_corridor_is_where_nobody_has_looked(self):
+        """The player sees the whole corridor and nobody in it. So the monster is behind one of the openings, not next to the player."""
+        env, seen = AgentEnv('Peek6', text=True), 0
+        for seed in range(12):
+            env.reset(seed)
+            player, rng = Player(env, None), np.random.default_rng(0)
+            rules = learned(lambda places: (places.steps == 1).astype(float))
+            player.look(rules, rng)
+            x, y, *_ = map(int, env.raw['blstats'][:3])
+            if not player.scene.alive[0].any():
+                continue
+            place = int(player.scene.mx[0, 0]), int(player.scene.my[0, 0])
+            monster = Hidden(place, 0, awake=True)
+            player.scene.alive[:] = False
+            ground, entry = player.scene.terrain[0].copy(), np.stack(np.meshgrid(np.arange(79), np.arange(21)), -1)
+            places = Places(player.walk, player.looked)
+            ground[places.y[places.steps == 1], places.x[places.steps == 1]] = FLOOR
+            entry[places.y, places.x] = places.entry
+            for _ in range(3):
+                self.assertTrue(monster.turn(player.scene, ground, entry, rules, False, rng))
+            ys, xs = np.nonzero(monster.belief)
+            self.assertTrue((player.scene.terrain[0][ys, xs] == UNKNOWN).all())
+            openings = far_from(places.x, places.y, *place)[places.steps == 1]
+            self.assertEqual(far_from(xs, ys, *place).min(), openings.min())      # behind the closest one, if no other can be reached yet
+            self.assertTrue((player.scene.terrain[0][monster.places[:, 1], monster.places[:, 0]] == FLOOR).all())
+            seen += 1
+        env.close()
+        self.assertGreater(seen, 5)
+
     def test_imagined_games_know_the_hidden_monster_but_do_not_show_it(self):
         env, net = AgentEnv(corner(), text=True), policy()
         obs = env.reset(3)
         player, rng = Player(env, None), np.random.default_rng(0)
-        player.look(PACE, rng)
+        player.look(LEARNED, rng)
         for key in 'kk':
             obs, *_ = env.step('kljhunby,zf'.index(key))
-            player.look(PACE, rng)
+            player.look(LEARNED, rng)
         logits, values, state = net.step(torch.from_numpy(obs)[None], net.initial_state(1))
         root = Root(player.scene, env.raw, env.memory, 2, state, logits[0].detach().numpy(), values[0, 0].item(), player.hidden)
         env.close()
@@ -338,7 +417,7 @@ class DarkTests(unittest.TestCase):
     def test_places_are_unseen_and_their_way_starts_on_known_floor(self):
         self.env.reset(5)
         player = Player(self.env, None)
-        player.look(PACE)
+        player.look(LEARNED)
         terrain, s = player.scene.terrain[0], player.scene
         places = Places(terrain, player.looked)
         self.assertGreater(len(places), 10)
@@ -365,7 +444,7 @@ class DarkTests(unittest.TestCase):
         for seed in range(5, 10):
             self.env.reset(seed)
             player = Player(self.env, None)
-            player.look(PACE)
+            player.look(LEARNED)
             places = Places(player.scene.terrain[0], player.looked)
             chance, floor = model.place_chance(places), walkable(self.env)[places.y, places.x]
             self.assertAlmostEqual(chance.sum(), 1)
@@ -379,7 +458,7 @@ class DarkTests(unittest.TestCase):
         for seed in range(5, 9):
             self.env.reset(seed)
             player = Player(self.env, None)
-            player.look(PACE)
+            player.look(LEARNED)
             places, ways = Places(player.scene.terrain[0], player.looked), player.known_ways()
             chance = np.where(np.arange(len(places)) % 2, 1., 0.2) * rng.random(len(places))
             guesses = Guesses(0, places, chance, ways, 12, rng)
@@ -402,7 +481,7 @@ class DarkTests(unittest.TestCase):
         net, rng = policy(), np.random.default_rng(3)
         self.env.reset(5)
         player = Player(self.env, net.initial_state(1))
-        player.look(PACE)
+        player.look(LEARNED)
         s, places = player.scene, Places(player.scene.terrain[0], player.looked)
         guesses = Guesses(0, places, np.ones(len(places)), player.known_ways(), 12, rng)
         root = Root(s, self.env.raw, self.env.memory, 0, net.initial_state(1), np.zeros(11), 0.0, guesses=guesses)
@@ -459,7 +538,7 @@ class DarkTests(unittest.TestCase):
         env = AgentEnv(MapSpec('peep', {}, grid, (1, 7), (4, 5), (11, 7), [], horizon=100), text=True, **REWARDS)
         env.reset(1)
         player, net = Player(env, policy().initial_state(1)), policy()
-        player.look(PACE)
+        player.look(LEARNED)
         s, places = player.scene, Places(player.scene.terrain[0], player.looked)
         x0, y0 = int(s.x[0]) - 1, int(s.y[0]) - 7            # where the map lies on the screen
         room = [(x0 + x, y0 + y) for y in range(3, 6) for x in range(4, 9)]
@@ -541,7 +620,7 @@ class WandTests(unittest.TestCase):
             env = AgentEnv(hall(monster=(7, 2), wand=(2, 2), width=10, asleep=True), text=True, **REWARDS)
             env.reset(seed)
             player, record, done = Player(env, None), GameRecord(env), False
-            player.look(ScreenModel().pace.numpy(), rng)
+            player.look(Physics(ScreenModel()), rng)
             for key in 'l,' + 3 * 'zfl':
                 if done or env.kills:
                     break
@@ -549,7 +628,7 @@ class WandTests(unittest.TestCase):
                 _, reward, done, info = env.step(action)
                 record.add(env, action, reward, done, info)
                 if not done:
-                    player.look(ScreenModel().pace.numpy(), rng)
+                    player.look(Physics(ScreenModel()), rng)
             if env.kills and not done:
                 seen += 1
                 overwritten += 'You kill' not in text(env.raw['message'])

@@ -13,7 +13,7 @@ from wand_agent.ppo import ActorCritic
 from wand_agent.features import obs_dim
 from wand_agent.screen_model import (DIRECTION, FIRE, FLOOR, MOVES, NO_PROMPT, NO_WAY, PATCH, REACH, UNKNOWN, WALL, WHICH_WAND, ZAP, H, W,
                                      Dream, ScreenModel, Tracker, Ways, monster_inputs, steps_to)
-from wand_agent.solver import GAMMA, LITTLE, PRICE, SOME, UNSEEN, Duel, Habits, Physics
+from wand_agent.solver import GAMMA, LITTLE, PRICE, SOME, UNSEEN, Duel, Habits, Lookout, Physics, Search
 
 SIZE = REACH + 1
 
@@ -175,6 +175,169 @@ def halls(monsters, wand=(2, 2), asleep=True, width=16, stairs=None):
     return MapSpec('hall', {}, grid, (1, 2), wand, stairs or (width - 2, 1), [('minotaur', m) for m in monsters], horizon=100, asleep=asleep)
 
 
+class SearchTests(unittest.TestCase):
+    """A corridor with rooms above it; the wand is in one of them."""
+    HALL = '###############', '#.###.###.###.#', '#.###.###.###.#', '#.............#', '###############'
+    ROOMS = [(6, 6), (10, 6), (14, 6), (18, 6)]     # the far ends; from the corridor square two below they are in view
+
+    def search(self, rules, monsters, places=(0, 1, 2, 3), exits=(), chances=None):
+        terrain = ground(*self.HALL)
+        ways = Ways(terrain)
+        self.at, self.ways = lambda x, y: int(ways.index[y, x]), ways
+        chances = chances or [1 / max(1, len(places))] * len(places)
+        spread = []
+        for place, asleep in monsters:
+            one = np.eye(len(ways.x))[self.at(*place)]
+            spread.append((one * (1 - asleep), one * asleep))
+        return Search(Duel(rules, terrain, ways, exits), spread, [(self.at(*self.ROOMS[i]), c) for i, c in zip(places, chances)],
+                      lambda square, squares: ways.x[squares] == ways.x[square])
+
+    def goal(self, search, room):
+        """The place (x, y) that a room consists of; None: the stairs."""
+        return None if room is None else tuple(int(v[search.places[search.numbers(room)[0]]]) for v in (self.ways.x, self.ways.y))
+
+    def test_a_walk_sees_every_place_once_and_goes_no_farther_than_it_must(self):
+        search = self.search(physics(), [((18, 8), 0.)])
+        for first in search.rooms:
+            squares, found, left, leave = search.walk(self.at(12, 8), (first,))
+            self.assertEqual((left, sum(found.values()), leave), (0, search.every, False))
+            when = next(number for number, places in found.items() if places & first)
+            self.assertEqual(when, abs(self.goal(search, first)[0] - 12))              # others that are on the way may come before
+            at = self.at(12, 8)
+            for number, square in enumerate(squares, 1):
+                self.assertIn(square, search.duel.next[at])
+                self.assertEqual(found.get(number, 0), found.get(number, 0) & search.view(square))
+                self.assertGreaterEqual(self.ways.y[square], 7)     # nobody goes to the end of a room that is in view from its door
+                at = square
+        squares, found, left, _ = search.walk(self.at(10, 8), ())
+        self.assertEqual(self.goal(search, found[0]), self.ROOMS[1])           # in view at once
+        self.assertIsNone(search.walk(self.at(10, 8), (), leave=True))         # there are no stairs
+
+    def test_the_chance_to_win_agrees_with_many_games_played_by_dice(self):
+        rules = physics(death=(0.6, 0.2, 0.1, 0.), habits=Chaser(0.3))
+        search = self.search(rules, [((18, 8), 0.4)], places=(2, 0), chances=[0.4, 0.6])
+        here, rng, duel, games = self.at(12, 8), np.random.default_rng(0), search.duel, 4000
+        dreams, walks = duel.sleeping(self.at(18, 8), True), [search.walk(here, (room,)) for room in search.rooms]
+        for worth, (squares, found, _, _) in zip(search.worth(walks), walks):
+            total = 0.
+            for _ in range(games):
+                wand = rng.choice([0, 1], p=[0.4, 0.6])
+                player, monster, asleep, time, alive = here, self.at(18, 8), rng.random() < 0.4, 0, True
+
+                def go(square):
+                    nonlocal player, monster, asleep, time, alive
+                    player, time = square, time + 1
+                    asleep = asleep and rng.random() > rules.wakes
+                    if not asleep and alive:
+                        alive = rng.random() < duel.alive[player, monster]
+                        monster = int(duel.goes[player, monster, rng.choice(SOME, p=duel.chance[player, monster] / duel.chance[player, monster].sum())]) - duel.n * player
+                for square in squares:
+                    go(square)
+                    if found.get(time, 0) >> wand & 1:
+                        place = int(search.places[wand])
+                        for square in search.path(player, place):
+                            go(square)
+                        total += alive * GAMMA ** (time + 1) * (dreams[place] if asleep else duel.after_armed[place, monster])
+                        break
+            self.assertAlmostEqual(worth, total / games, delta=0.03)
+
+    def test_a_player_does_not_look_for_the_wand_next_to_the_minotaur(self):
+        """Without danger the closest room comes first; with a minotaur on that side the other one."""
+        here, sleepy = (11, 8), physics()
+        sleepy.wakes = 0.
+        for monster, asleep, rules, best in (((18, 8), 1., sleepy, 1), ((15, 8), 0., physics(), 1), ((9, 8), 0., physics(), 2)):
+            search = self.search(rules, [(monster, asleep)], places=(1, 2), chances=[0.5, 0.5])
+            value, room, square = search.best(self.at(*here))
+            self.assertGreater(value, 0.3)
+            self.assertEqual(self.goal(search, room), self.ROOMS[best], (monster, value))
+            self.assertIn(square, search.duel.next[self.at(*here)])
+
+    def test_whoever_can_leave_by_the_stairs_does_not_look_for_the_wand(self):
+        search = self.search(physics(), [((6, 8), 0.)], places=(1,), exits=((18, 8),))
+        value, room, _ = search.best(self.at(14, 8))
+        self.assertIsNone(room)
+        self.assertGreater(value, 0.95)
+        search = self.search(physics(), [((17, 8), 0.)], places=(0,), exits=((18, 8),))
+        self.assertEqual(self.goal(search, search.best(self.at(10, 8))[1]), self.ROOMS[0])
+
+    def test_the_room_of_the_last_move_is_kept_unless_another_one_is_clearly_better(self):
+        rules = physics()
+        rules.wakes = 0.
+        search = self.search(rules, [((18, 6), 1.)], places=(0, 1), chances=[0.5, 0.5])
+        here = self.at(8, 8)       # in the middle between both rooms
+        self.assertEqual([search.best(here, before)[1] for before in search.rooms], search.rooms)
+
+    def test_nothing_can_be_reached(self):
+        self.assertIsNone(self.search(physics(), [((18, 8), 0.)], places=()).best(self.at(10, 8)))
+
+    def test_a_place_across_the_water_is_seen_but_worth_nothing(self):
+        search = self.search(physics(), [((18, 8), 0.)], places=(0, 1), chances=[0.9, 0.1])
+        far = search.places[0]
+        search.ways.steps[:, far] = search.ways.steps[far] = 255        # nobody can get there
+        search.ways.steps[far, far] = 0
+        search.sight = lambda square, squares: np.ones(len(squares), bool)
+        value, room, _ = search.best(self.at(14, 8)) or (0., None, None)
+        self.assertLess(value, 0.1)
+
+    def test_all_monsters_dead_or_gone_is_no_error(self):
+        search = self.search(physics(death=(1., 1., 1., 1.)), [((14, 8), 0.)])
+        self.assertLess(search.best(self.at(12, 8))[0], 1e-6)
+
+
+class LookoutTests(unittest.TestCase):
+    """The monster is somewhere in the left part of a corridor; the player, with the wand, in a room beside its middle."""
+    HALL = '###############', '#######.#######', '#######.#######', '#.............#', '#######.#######', '###############'
+
+    def lookout(self, rules, monsters, wand=None, exits=()):
+        terrain = ground(*self.HALL)
+        ways = Ways(terrain)
+        self.at, self.ways = lambda x, y: int(ways.index[y, x]), ways
+        duel = Duel(rules, terrain, ways, exits, wand)
+        spread = []
+        for places, asleep in monsters:
+            one = np.eye(len(ways.x))[[self.at(*place) for place in places]].mean(0)
+            spread.append((one * (1 - asleep), one * asleep))
+
+        def sight(square):      # in the same row or column with nothing between them
+            x, y = ways.x[square], ways.y[square]
+            return (ways.y == y) & (y == 8) | (ways.x == x) & (x == 12) | (np.arange(len(ways.x)) == square)
+        return Lookout(duel, spread, sight)
+
+    def test_the_chances_are_followed_as_by_a_single_player(self):
+        look = self.lookout(physics(death=(0.6, 0.2, 0.1, 0.), habits=Chaser(0.3)), [([(6, 8), (8, 8)], 0.3)])
+        way = [self.at(12, 7), self.at(12, 6), self.at(12, 7)]
+        state, gain = look.start, np.zeros(1)
+        for square in way:                                     # step by step, with the code that Search uses
+            state = look._step(state, square)
+            seen = look.sight(square)
+            gain += (state[0] * seen) @ look.duel.armed[square] + look._dream(state[1] * seen, square)
+            state = state[0] * ~seen, state[1] * ~seen
+        mine, left = look._walk(look.start, way, True)
+        np.testing.assert_allclose(mine, gain, atol=1e-6)
+        np.testing.assert_allclose(left[0], state[0], atol=1e-6)
+        np.testing.assert_allclose(left[1], state[1], atol=1e-6)
+
+    def test_somebody_with_a_wand_waits_in_line_and_not_beside_the_corridor(self):
+        """The monster comes along the corridor. In the room above it a player sees it only when it is next to the door, and with this
+        wand, which never hits at once, that is too late. In the corridor there is time for several zaps."""
+        look = self.lookout(physics(hit=0.6), [([(6, 8), (7, 8)], 0.)])
+        value, square = look.best(self.at(12, 7), True)
+        self.assertEqual((int(self.ways.x[square]), int(self.ways.y[square])), (13, 8))
+        self.assertGreater(value, 0.8)
+
+    def test_the_wand_in_view_is_fetched(self):
+        look = self.lookout(physics(), [([(6, 8)], 0.)], wand=(12, 6))
+        here = self.at(12, 7)
+        self.assertEqual(look.best(here, False)[1], self.at(12, 6))
+        self.assertEqual(look.best(self.at(12, 6), False)[1], self.at(12, 6))      # here it is: pick it up
+
+    def test_the_stairs_close_by_win(self):
+        look = self.lookout(physics(), [([(6, 8)], 0.)], exits=((14, 8),))
+        value, square = look.best(self.at(12, 7), True)
+        self.assertEqual(int(self.ways.x[square]), 13)
+        self.assertGreater(value, 0.99)
+
+
 class MemoryTests(unittest.TestCase):
     def test_a_monster_that_is_stuck_is_not_asleep(self):
         tracker = Tracker()
@@ -199,13 +362,13 @@ class MemoryTests(unittest.TestCase):
         for seed in range(12):
             env.reset(seed)
             player, done = Player(env, None), False
-            pace, rng = np.full((5, 3), 1 / 3), np.random.default_rng(0)
-            player.look(pace, rng)
+            learned, rng = Physics(ScreenModel([''])), np.random.default_rng(0)
+            player.look(learned, rng)
             for key in 'l,zfl':
                 _, _, done, _ = env.step('kljhunby,zf'.index(key))
                 if done:
                     break
-                player.look(pace, rng)
+                player.look(learned, rng)
             if not done and env.kills and not player.scene.alive.any():
                 both += 1
                 self.assertEqual(player.hidden, [])
@@ -224,6 +387,24 @@ class AgentTests(unittest.TestCase):
             agent = PlanningAgent(self.net, self.model, copies=0, solve=1, width=width)
             return [(r['steps'], r['end_status']) for r in agent.play(halls([(12, 2)], asleep=False), range(5))]
         self.assertEqual(games(1), games(4))
+
+    def test_a_monster_that_may_be_anywhere_is_not_forgotten(self):
+        agent, env = PlanningAgent(self.net, self.model, copies=0, solve=1), AgentEnv('Arena', text=True)
+        for seed in range(50):          # a large one: then the chance of a single square is small
+            env.reset(seed)
+            player = Player(env, None)
+            player.look()
+            free = player.scene.terrain[0] == FLOOR
+            if free.sum() > 220:
+                break
+        env.close()
+        lost = Hidden((int(player.scene.x[0]), int(player.scene.y[0])), 0, awake=True)
+        lost.belief, player.hidden = free / free.sum(), [lost]
+        player.scene.alive[:], player.entry = False, np.stack(np.meshgrid(np.arange(W), np.arange(H)), -1)
+        (squares, share, _), = agent.monsters(player, player.known_ways())
+        self.assertGreater(len(squares), 200)
+        self.assertEqual(len(squares), free.sum())
+        self.assertAlmostEqual(share.sum(), 1)
 
     def test_the_planner_can_do_without_the_rules(self):
         """rules=0: imagined games go on as the agent's own network would; nobody tells them how the game is played."""

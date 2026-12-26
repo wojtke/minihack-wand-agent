@@ -75,11 +75,14 @@ caffeinate -s python tools/polite_queue.py runs/queue.json                  # fo
 
 All of this is own code and starts from a trained PPO agent with memory and the 11 native inputs.
 
-**Planning** ([planning.py](experiments/wand_agent/planning.py)). Before a move the agent imagines a few plans (go on as it would, walk to a square, one step, zap) and starts the best one: rollouts as in Sutton & Barto, chapter 8.10, with the agent's critic at the end. The games are imagined in a **model of the screen** ([screen_model.py](experiments/wand_agent/screen_model.py)): small networks learned from the agent's own training games, each for one thing (does a step work, where does a monster go, does a ray hit, what does a hit do ...). It knows only what the player has seen. Monsters that went out of sight are remembered, and while the wand or the stairs have not been found, every imagined game hides them in another likely place.
+**Planning** needs a **model of the screen** ([screen_model.py](experiments/wand_agent/screen_model.py)): small networks learned from the agent's own training games, each for one thing (does a step work, where does a monster go, does a ray hit, what does a hit do ...). It knows only what the player has seen. There are two planners ([planning.py](experiments/wand_agent/planning.py)):
+
+- **Exact play** (`copies=0,solve=1`, the best one, [solver.py](experiments/wand_agent/solver.py)). *Monsters in view:* value iteration over all pairs (square of the player, square of the monster) with the chances of the learned model. *Out of sight:* every hidden monster is a cloud of chances that moves on with the learned model. With the wand in hand or in view the player compares places to wait at; while the wand has not been found, it compares whole walks through the places where it may lie (`hunt=0`: simple rules look for it instead).
+- **Rollouts** (`copies=4,horizon=30`), as in Sutton & Barto, chapter 8.10: before a move the agent imagines a few plans (go on as it would, walk to a square, one step, zap), several games for each, with the agent's critic at the end, and starts the best one.
 
 ```sh
 python -m wand_agent.screen_model --agent runs/x/latest.npz --out runs/models/x.npz        # play 1M moves and learn the model
-python -m wand_agent.evaluate --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz --levels Arena Peek4 --out runs/plan.json
+python -m wand_agent.evaluate --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz,copies=0,solve=1 --levels Arena Peek4 --out runs/plan.json
 python tools/compare_evals.py "alone=runs/eval-s*.json" "planning=runs/plan-s*.json"      # tables over training seeds
 python tools/watch_planning.py --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz --games Ring@300000003 --out runs/viz/plan.html
 python tools/check_imagination.py --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz --levels Pro Ring --out runs/truth.json

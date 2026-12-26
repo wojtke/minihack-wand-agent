@@ -60,7 +60,7 @@ class MakeQueueTests(unittest.TestCase):
         for player in players:
             if player.startswith('plan:'):
                 parse(player)
-        for setting in 'solve=1', 'horizon=30', 'rules=0', 'sweeps=1', 'model=real', 'simulations=16':
+        for setting in 'solve=1', 'hunt=0', 'horizon=30', 'rules=0', 'sweeps=1', 'model=real', 'simulations=16':
             self.assertTrue(any(setting in p for p in players), setting)
         self.assertIn('Arena:race=-2', levels)
         for level in levels:

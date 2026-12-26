@@ -29,7 +29,8 @@ POLISH = {
     '… without going round in circles': '… bez chodzenia w kółko',
     '… a simple rule: to the wand, then to the stairs': '… prosta reguła: po różdżkę, potem do schodów',
     '… rules with the learned model': '… reguły z wyuczonym modelem',
-    '… exact play in the learned model': '… dokładne rozwiązanie w modelu',
+    '… the fight solved exactly in the model': '… walka rozwiązana dokładnie w modelu',
+    '… whole walks compared as well': '… a przy szukaniu porównywanie tras',
     'rules with the learned model': 'reguły z wyuczonym modelem',
     'exact play in the learned model': 'dokładne rozwiązanie w modelu',
     'trained on Easy–Pro': 'trening na Easy–Pro',
@@ -156,7 +157,15 @@ LADDER = dict(alone=('agent alone', BLUE, 'generalization/{}-s*/eval.json'),
               none=('… without going round in circles', BLUE, 'ladder/{}-s*-none.json'),
               rule=('… a simple rule: to the wand, then to the stairs', AQUA, 'ladder/{}-s*-rule.json'),
               rules=('… rules with the learned model', YELLOW, 'ladder/{}-s*-rules.json'),
-              solver=('… exact play in the learned model', ORANGE, 'planning/{}-s*-solver.json'))
+              fight=('… the fight solved exactly in the model', ORANGE, 'ladder/{}-s*-fight.json'),
+              solver=('… whole walks compared as well', ORANGE, 'planning/{}-s*-solver.json'))
+
+
+def named(name):
+    """What a player of the ladder is called in the other figures, where not everything below it is shown."""
+    return dict(none='agent alone', solver='exact play in the learned model').get(name) or LADDER[name][0].removeprefix('… ')
+
+
 AGENTS = (('easypro', 'trained on Easy–Pro'), ('all', 'trained on all 14 levels'))
 SEVEN = ['Pro', 'Arena', 'Ring', 'River', 'Peek4', 'Peek6', 'Horde2']   # STUDY of make_queue.py
 
@@ -212,7 +221,7 @@ def planning(plt, runs):
         for name in players:
             data = player(runs, name, kind)
             dots(axis, [(where[level], rates(data, [level])) for level in where if data and all(level in run for run in data.values())],
-                 LADDER[name][1], say(LADDER[name][0].removeprefix('… ')))
+                 LADDER[name][1], say(named(name)))
         axis.set_title(say(title))
         axis.set_yticks(list(where.values()), list(where))
         axis.tick_params(axis='y', labelcolor=INK)
@@ -256,7 +265,7 @@ def endings(plt, runs):
             axis.annotate(f'{moves:.0f}', (103, -y), va='center', fontsize=8.5, color=INK, annotation_clip=False)
         axis.annotate(say('moves to win'), (103, 0.5), va='bottom', fontsize=8, color=GRAY, annotation_clip=False)
         axis.set_title(say(title))
-        axis.set_yticks([-y for y in range(len(players))], [say('agent alone' if name == 'none' else LADDER[name][0].removeprefix('… ')) for name in players])
+        axis.set_yticks([-y for y in range(len(players))], [say(named(name)) for name in players])
         axis.tick_params(axis='y', labelcolor=INK)
         axis.grid(visible=False)
         axis.spines['bottom'].set_visible(False)
@@ -301,10 +310,10 @@ def lessons(plt, runs):
     """How much must the model know, and what is it worth to look further ahead?"""
     figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.5), sharey=True, gridspec_kw=dict(wspace=0.08))
     moves, turns = ('0k', '10k', '100k', '1000k'), (1, 2, 4, 8, 16, 32, 100)
-    drawn = [study(axes[0], moves, lambda x: runs / 'study-lessons' / f'easypro-s*-{name}-{x}.json', SEVEN, LADDER[name][1], LADDER[name][0].removeprefix('… '))
+    drawn = [study(axes[0], moves, lambda x: runs / 'study-lessons' / f'easypro-s*-{name}-{x}.json', SEVEN, LADDER[name][1], named(name))
              for name in ('rules', 'solver')]
     deep = lambda x: runs / 'study-lessons' / 'easypro-s*-solver-1000k.json' if x == 100 else runs / 'study-depth' / f'easypro-s*-depth{x}.json'
-    drawn.append(study(axes[1], turns, deep, SEVEN, ORANGE, LADDER['solver'][0].removeprefix('… ')))
+    drawn.append(study(axes[1], turns, deep, SEVEN, ORANGE, named('solver')))
     if not any(drawn):
         return None
     alone = rates(player(runs, 'alone', 'easypro'), SEVEN)
@@ -328,7 +337,7 @@ def race(plt, runs):
             data = found(runs / 'study-race' / f'{kind}-s*-{name}.json')
             if data:
                 line(axis, list(starts), [[rates({s: r}, [f'Arena:race={x}'])[0] for x in starts] for s, r in data.items()], LADDER[name][1],
-                     say('agent alone' if name == 'none' else LADDER[name][0].removeprefix('… ')))
+                     say(named(name)))
                 drawn = True
         axis.set_title(say(title))
         axis.set_xticks(list(starts), [f'{x:+d}' if x else '0' for x in starts])

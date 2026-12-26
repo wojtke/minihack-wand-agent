@@ -1,8 +1,11 @@
 """A player that looks ahead: a trained agent with a learned model of the screen (screen_model.py).
 
 There are three ways to use the same model:
-    exact play      (copies=0, solve=1) rules look for the wand; the race to it and the fight are solved exactly, by value
-                    iteration in the learned model (solver.py). The best one.
+    exact play      (copies=0, solve=1) the best one, see solver.py: the race to the wand and the fight are solved exactly, by
+                    value iteration in the learned model (Duel). While monsters are out of sight, the chance that one is on a
+                    square is followed for every square (Hidden), and whole walks are compared: where to wait for them (Lookout)
+                    and in which order to look for the wand (Search; hunt=0 leaves that to the rules). Without a monster about,
+                    rules look for the wand on the quickest way
     rules           (copies=0) the wand, the minotaur, the stairs: the order is written down, the model judges what is
                     uncertain, one turn ahead (Dream.guide)
     imagined games  (copies=4, horizon=30) the first version, see below
@@ -37,16 +40,17 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 
 from .features import MONSTER, OBJECT, PublicMemory, layout
 from .native import KEYS
-from .screen_model import (AWKWARD, CLOSED, DIRECTION, DOOR, FAR, FIRE, FLOOR, MOVES, NO_PROMPT, NO_WAY, PICKUP, REACH, STAIRS, WALL,
-                           WAND, WHICH_WAND, ZAP, H, W, Dream, Guesses, Places, Root, Scenes, ScreenModel, Tracker, Ways, approach,
+from .screen_model import (AWKWARD, CLOSED, DIRECTION, DOOR, FAR, FIRE, FLOOR, MOVES, NO_PROMPT, PICKUP, REACH, STAIRS, UNKNOWN, WALL,
+                           WAND, WHICH_WAND, ZAP, H, W, Dream, Guesses, Places, Root, Scenes, ScreenModel, Tracker, Ways,
                            choose, door_moves, edge_of_known, follow, in_sight, is_dark, look_around, monsters_in_view, steps_to)
-from .solver import LITTLE, MANY, SWEEPS, Duel, Physics
+from .solver import LITTLE, MANY, SWEEPS, Duel, Lookout, Physics, Search
 
 # What training pays besides the game's own reward; the agent's critic counts in these units.
 REWARDS = dict(visit_bonus=0.01, bonus_cap=4.0, wand_bonus=0.5, death_penalty=1.0, kill_bonus=0.5, frozen_penalty=0.01, drop_penalty=0.05)
@@ -176,40 +180,67 @@ class RealCopy:
 
 
 class Hidden:
-    """A monster that went out of sight alive: a few guesses of where it is now.
+    """A monster that went out of sight alive: how likely is it on every square?
 
-    Every turn each guess comes closer to the player on the shortest known way. A guess on a square that the
-    player sees is wrong; it starts again on any square out of sight that the monster can have reached. So a
-    monster that should be here by now, but is not, is believed to have stayed somewhere, not to wait behind
-    the corner (in the agent's games: 1.2 squares per turn in the first 10 turns out of sight, 0.5 after 20)."""
-    GUESSES, MEMORY = 24, 40    # per monster; turns until it is forgotten
+    Every turn these chances move on as the learned network says that monsters move; it is the same network that is asked about
+    monsters in view. Squares that the player sees and that are empty drop out. A monster can also have gone where the player has
+    never looked, so unknown squares that the model takes for floor count as well."""
+    MEMORY = 40          # turns until it is forgotten
+    SURPRISE = 0.1       # it does so often something else than the network says: a step in any direction, or none
+    GUESSES = 24         # draws for the imagined games
 
-    def __init__(self, place, still, awake=False):
-        self.last, self.awake = place, awake      # where it was seen last; has it moved since it was seen first?
-        self.places, self.still, self.turns = np.array([place] * self.GUESSES), 1 if awake else max(1, still), 0
+    def __init__(self, place, still, awake=False, asleep=0.):
+        """asleep: the chance that it sleeps, and then it is still where it was seen last."""
+        self.last, self.awake, self.still, self.turns = place, awake, 1 if awake else max(1, still), 0
+        self.asleep, self.belief = asleep, np.zeros((H, W))
+        self.belief[place[1], place[0]] = 1 - asleep
+        self.places = np.array([place] * self.GUESSES)
 
-    def turn(self, scene, ways, pace, rng):
-        """A turn has passed and the monster is not on the screen. Returns False when it can be nowhere."""
+    def turn(self, scene, ground, entry, physics, dark, rng):
+        """A turn has passed and the monster is not on the screen. ground: the map with the unknown squares that are probably floor
+        as floor; entry [H, W, 2]: for these squares the known one that they are reached from. False: it can be nowhere."""
         self.turns += 1
-        n = np.zeros(self.GUESSES, int)
-        squares = (rng.random(self.GUESSES)[:, None] > np.cumsum(pace[self.still])).sum(1)
-        x, y = approach(ways, *self.places.T, n + scene.x[0], n + scene.y[0], squares, rng)
-        wrong = np.nonzero(in_sight(scene, n, x, y))[0]
-        if len(wrong):
-            dark = ~in_sight(scene, np.zeros(len(ways.x), int), ways.x, ways.y)
-            far = ways.steps[ways.index[self.last[1], self.last[0]], :len(ways.x)]
-            near = np.nonzero(dark & (far <= 1.25 * self.turns + 1))[0]
-            if not len(near):
-                near = np.nonzero(dark & (far == far[dark].min(initial=NO_WAY)) & (far < NO_WAY))[0]
-            if not len(near):
+        px, py, woken = scene.x[0], scene.y[0], self.asleep * physics.wakes
+        self.asleep -= woken
+        self.belief[self.last[1], self.last[0]] += woken
+        free, new = ground == FLOOR, np.zeros((H, W))
+        y, x = np.nonzero(self.belief > 1e-4)
+        if len(x):
+            chance, nx, ny = physics.habits.after(ground, px, py, x, y)
+            stays = ~free[ny, nx]
+            np.add.at(new, (np.where(stays, y[:, None], ny), np.where(stays, x[:, None], nx)), chance * self.belief[y, x][:, None])
+            wide = np.pad(self.belief, 1)
+            around = sum(wide[1 + dy:H + 1 + dy, 1 + dx:W + 1 + dx] for dx, dy in [(0, 0), *MOVES]) * free
+            new = (1 - self.SURPRISE) * new + self.SURPRISE * around / max(around.sum(), 1e-9) * self.belief.sum()
+        y, x = np.nonzero(free & (scene.terrain[0] == FLOOR))
+        near = np.maximum(np.abs(x - px), np.abs(y - py)) <= 1
+        seen = near if dark else near | in_sight(scene, np.zeros(len(x), int), x, y)
+        new[y[seen], x[seen]] = 0
+        if seen[(x == self.last[0]) & (y == self.last[1])].any():
+            self.asleep = 0.
+        if new.sum() + self.asleep < 1e-3:   # not where it should be: then anywhere out of sight that it can have reached
+            unseen = free.copy()
+            unseen[y[seen], x[seen]] = False
+            ys, xs = np.nonzero(unseen)
+            far = np.maximum(np.abs(xs - self.last[0]), np.abs(ys - self.last[1]))
+            close = far <= max(1.25 * self.turns + 1, far.min(initial=99))
+            if not close.any():
                 return False
-            pick = near[rng.integers(len(near), size=len(wrong))]
-            x[wrong], y[wrong] = ways.x[pick], ways.y[pick]
-        self.places = np.stack([x, y], 1)
+            new[ys[close], xs[close]] = 1
+        total = new.sum() + self.asleep
+        self.belief, self.asleep = new / total, self.asleep / total
+        all_ = self.belief.copy()
+        all_[self.last[1], self.last[0]] += self.asleep
+        ys, xs = np.nonzero(all_)
+        chance = np.cumsum(all_[ys, xs])
+        pick = np.minimum(np.searchsorted(chance, (np.arange(self.GUESSES) + rng.random()) / self.GUESSES * chance[-1]), len(xs) - 1)
+        self.places = entry[ys[pick], xs[pick]]
         return self.turns <= self.MEMORY
 
     def distance(self, x, y):
-        return int(np.abs(self.places - (x, y)).max(1).min())
+        ys, xs = np.nonzero(self.belief > 0.02)
+        far = np.maximum(np.abs(xs - x), np.abs(ys - y)).min(initial=99)
+        return int(min(far, max(abs(self.last[0] - x), abs(self.last[1] - y))) if self.asleep > 0.02 else far)
 
 
 class Player:
@@ -231,12 +262,14 @@ class Player:
         self.ruled = False   # do we play by the rules now?
         self.duel = None     # the best play on the known map (solver.py), and what it was worked out for
         self.duel_of, self.met = None, {}   # met: how often the same situation came up
+        self.hunt = self.hunt_of = self.door = None   # the same for the search of the wand, and the entry that it goes to
+        self.entry = None    # [H, W, 2] see Hidden.turn
         self.awake = False   # has a monster moved in this game? One that comes back into view is not asleep then
         # At the last move: the agent's own input, the output of its network, and was a plan followed?
         self.own = self.logits = self.value = self.planned = None
 
-    def look(self, pace=None, rng=None):
-        """Read the screen. With pace (ScreenModel.pace) also follow the monsters that are out of sight."""
+    def look(self, physics=None, rng=None):
+        """Read the screen. With what a model has learned (solver.Physics) also follow the monsters that are out of sight."""
         raw = self.env.raw
         now = int(raw['blstats'][20])
         passed = self.time is not None and now > self.time
@@ -249,12 +282,12 @@ class Player:
         self.time, last = now, self.scene
         self.scene = Scenes.of_screen(raw, self.env.memory, self.tracker)
         self.read_map(raw, last, passed)
-        if pace is not None and self.missing() is not None:
+        if physics is not None and self.missing() is not None:
             if not self.dark and is_dark(raw['glyphs'], int(self.scene.x[0]), int(self.scene.y[0])):
                 self.dark, been = True, np.pad(self.env.memory.visits > 0, 1)   # until now only what was next to us is sure
                 self.looked = np.any([been[1 + dy:H + 1 + dy, 1 + dx:W + 1 + dx] for dx, dy in MOVES], 0)
             look_around(self.looked, self.scene, raw['glyphs'] if self.dark else None)
-        if pace is None or not passed:
+        if physics is None or not passed:
             return
         for place in set(places) - set(match.values()):   # a monster that comes into view is one that we had lost
             near = [h.distance(*place) for h in self.hidden]
@@ -272,9 +305,19 @@ class Player:
                 del gone[min(gone, key=lambda place: self._off_line(*place))]
             elif self.hidden:
                 self.hidden.remove(min(self.hidden, key=lambda h: h.distance(int(self.scene.x[0]), int(self.scene.y[0]))))
-        self.hidden += [Hidden(place, still, place in moved) for place, still in gone.items()]
+        self.hidden += [Hidden(place, still, place in moved, self.sleeps(place in moved, still, physics)) for place, still in gone.items()]
         if self.hidden:
-            self.hidden = [h for h in self.hidden if h.turn(self.scene, self.known_ways(), pace, rng)]
+            ground, self.entry = self.scene.terrain[0].copy(), np.stack(np.meshgrid(np.arange(W), np.arange(H)), -1)
+            places = Places(self.walk, self.looked)
+            if len(places):   # they can also be where we have never looked
+                floor = physics.model.floor_chance(places) > 0.5
+                ground[places.y[floor], places.x[floor]] = FLOOR
+                self.entry[places.y, places.x] = places.entry
+            self.hidden = [h for h in self.hidden if h.turn(self.scene, ground, self.entry, physics, self.dark, rng)]
+
+    def sleeps(self, moved, still, physics):
+        """The chance that a monster sleeps that has not moved for `still` turns; moved: it has moved before."""
+        return 0. if moved or self.awake and still == 0 else float(physics.asleep[still])
 
     def _in_the_ray(self, x, y):
         """Was the last input the direction of a zap, and is this square on the way of the ray?"""
@@ -372,13 +415,14 @@ class PlanningAgent:
     share one batch."""
 
     def __init__(self, policy, source='none', copies=4, horizon=60, every=8, squares=3, margin=0.02, doubt=1.0, search=12, again=12, gamma=0.99,
-                 parallel=2, width=8, safe=0, solve=0, sweeps=SWEEPS, rules=1, rewards=REWARDS, seed=0):
+                 parallel=2, width=8, safe=0, solve=0, hunt=1, sweeps=SWEEPS, rules=1, rewards=REWARDS, seed=0):
         if policy.meta['n_actions'] != 11:
             raise ValueError('Planning needs an agent with the 11 native inputs')
         self.policy, self.source = policy, source   # source: a ScreenModel, 'real', 'rule' or 'none'
         self.pace = source.pace.numpy() if isinstance(source, ScreenModel) else None
-        self.physics = Physics(source) if solve and isinstance(source, ScreenModel) else None   # solve=1: exact play against known monsters
+        self.physics, self.solving = Physics(source) if isinstance(source, ScreenModel) else None, bool(solve)   # solve=1: exact play against known monsters
         self.sweeps = sweeps       # turns that the exact play looks ahead
+        self.hunting = bool(hunt)  # solve=1: mind the monsters while looking for the wand as well (solver.Search)
         self.copies, self.horizon, self.every = copies, horizon, every   # copies=0: no imagined games, only the rules (and the exact play)
         self.squares, self.margin, self.doubt, self.gamma, self.parallel, self.width = squares, margin, doubt, gamma, parallel, width
         self.search = search   # copies per plan while the wand has not been found, each with its own guess of the place; 0: no guesses
@@ -464,7 +508,7 @@ class PlanningAgent:
                 self.totals['changed'] += plan.kind != AGENT
             ruled += [p for p in thinking if p.ruled]
         for p in ruled:
-            p.execution = Execution([self._try(self.solved, p) or self._try(self.by_rules, p) or Plan(AGENT)], np.zeros(1, int))
+            p.execution = Execution([self._try(self.solved, p) or self._try(self.searched, p) or self._try(self.by_rules, p) or Plan(AGENT)], np.zeros(1, int))
         actions = []
         for p in players:
             p.age += 1
@@ -477,7 +521,7 @@ class PlanningAgent:
 
     def _read(self, p):
         """The new screen. Returns AGENT: time to look for a plan, RULES: the next move by the rules, or STEP: just go on."""
-        p.look(self.pace, p.rng)
+        p.look(self.physics, p.rng)
         p.own = int(choose(p.logits[None], p.env.memory.visits[p.scene.y, p.scene.x], p.rng)[0])
         if self.source == 'none':
             return STEP
@@ -555,25 +599,21 @@ class PlanningAgent:
         s, ways = p.scene, p.known_ways()
         x, y, n = int(s.x[0]), int(s.y[0]), len(ways.x)
         here, armed = int(ways.index[y, x]), bool(s.wand[0]) and not s.empty[0]
-        # Where it is or may be, for how long it has not moved, and has it moved before?
-        monsters = [(np.array([[a, b]]), int(k), (int(a), int(b)) in p.tracker.awake) for a, b, on, k in zip(s.mx[0], s.my[0], s.alive[0], s.still[0]) if on]
-        monsters += [(h.places, h.still, h.awake) for h in p.hidden]
         wands = [(int(a), int(b)) for a, b, on, wand in zip(s.ox[0], s.oy[0], s.present[0], s.is_wand[0]) if on and wand and not s.wand[0]]
-        if self.physics is None or not monsters or here == n or n > MANY or not s.wand[0] and not wands:
+        if not self.solving or not (s.alive[0].any() or p.hidden) or here == n or n > MANY or not s.wand[0] and not wands:
             return None
         exits = tuple((int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on)
         what = ways, exits, wands[0] if wands else None, not exits and len(Places(p.walk, p.looked)) > 0, self.sweeps, p.dark
         if p.duel is None or p.duel_of[0] is not ways or p.duel_of[1:] != what[1:]:
             p.duel, p.duel_of = Duel(self.physics, s.terrain[0], *what), what
         worth, target = [], np.zeros(8)
-        for places, still, moved in monsters:
-            squares, count = np.unique(ways.index[places[:, 1], places[:, 0]], return_counts=True)
-            squares, share = squares[squares < n], count[squares < n] / max(1, count[squares < n].sum())
-            if len(squares):
-                asleep = 0 if moved or p.awake and still == 0 else self.physics.asleep[still]
-                each = [p.duel.moves(here, int(m), asleep, armed) for m in squares]
-                worth.append(sum(k * moves for k, (moves, _) in zip(share, each)))
-                target += sum(k * hit for k, (_, hit) in zip(share, each))
+        known = self.monsters(p, ways)
+        if known and not s.alive[0].any():
+            return self.watched(p, known, here, armed)
+        for squares, share, asleep in known:
+            each = [p.duel.moves(here, int(m), float(a), armed) for m, a in zip(squares, asleep)]
+            worth.append(sum(k * moves for k, (moves, _) in zip(share, each)))
+            target += sum(k * hit for k, (_, hit) in zip(share, each))
         if not worth:
             return None
         total = np.prod(worth, 0) / np.maximum(p.duel.alone(here, armed), 1e-6) ** (len(worth) - 1)
@@ -582,10 +622,108 @@ class PlanningAgent:
         if total[best] < 0.01:
             return None
         if best < 8:   # to and fro in the same situation: something is not as the model thinks
-            situation = here, armed, tuple(sorted(places[0].tobytes() for places, _, _ in monsters))
+            situation = here, armed, tuple(sorted(int(squares[0]) for squares, _, _ in known))
             p.met[situation] = p.met.get(situation, 0) + 1
             return Plan(STEP, key=best) if p.met[situation] <= 3 else None
         return Plan(SHOT, key=best - 8) if best < 16 else Plan(WALK, (x, y), steps_to(s.terrain[0], (x, y)))
+
+    def monsters(self, p, ways):
+        """What is known of every monster: [(squares where it may be, their shares, the chances that it sleeps there)]"""
+        s, n, out = p.scene, len(ways.x), []
+        for x, y, on, still in zip(s.mx[0], s.my[0], s.alive[0], s.still[0]):
+            if on and ways.index[y, x] < n:
+                asleep = p.sleeps((int(x), int(y)) in p.tracker.awake, int(still), self.physics)
+                out.append((np.array([ways.index[y, x]]), np.ones(1), np.array([asleep])))
+        for h in p.hidden:
+            y, x = np.nonzero(h.belief)
+            here = ways.index[y, x]
+            here = np.where(here < n, here, ways.index[p.entry[y, x, 1], p.entry[y, x, 0]])   # behind an entry counts as standing in it
+            awake, asleep = np.bincount(here, h.belief[y, x], n + 1)[:n], np.zeros(n)
+            last = ways.index[h.last[1], h.last[0]]
+            if last < n:
+                asleep[last] = h.asleep
+            share = awake + asleep
+            squares = np.nonzero(share > 0.02 * share.max())[0]
+            if len(squares):
+                share = share[squares]
+                out.append((squares, share / share.sum(), asleep[squares] / share))
+        return out
+
+    @staticmethod
+    def spread(known, n):
+        """The same as chances for every one of the n squares: [(awake there, asleep there)]"""
+        return [(np.bincount(squares, share * (1 - asleep), n), np.bincount(squares, share * asleep, n)) for squares, share, asleep in known]
+
+    @staticmethod
+    def sight(ways, terrain, dark):
+        """A function: which of the squares are in view from this one? (numbers of `ways`; targets=None: all of them)"""
+        def view(square, targets=slice(None)):
+            x, y, tx, ty = ways.x[square], ways.y[square], ways.x[targets], ways.y[targets]
+            if dark:
+                return np.maximum(np.abs(tx - x), np.abs(ty - y)) <= 1
+            eye = SimpleNamespace(x=np.array([x]), y=np.array([y]), map=np.zeros(1, int), terrain=terrain[None])
+            return in_sight(eye, np.zeros(len(tx), int), tx, ty)
+        return view
+
+    def watched(self, p, known, here, armed):
+        """The next step while no monster is in view, but some are known to be about (solver.Lookout)."""
+        s, ways = p.scene, p.duel.ways
+        best = Lookout(p.duel, self.spread(known, len(ways.x)), self.sight(ways, s.terrain[0], p.dark)).best(here, armed)
+        if best is None or best[0] < 0.01:
+            return None
+        p.worth, square = best
+        situation = here, armed, 'nobody in view'
+        p.met[situation] = p.met.get(situation, 0) + 1
+        if p.met[situation] > 3:      # the longer nothing comes, the less there is to wait for: let us go on
+            return None
+        if square == here:
+            x, y = int(s.x[0]), int(s.y[0])
+            return Plan(WALK, (x, y), steps_to(s.terrain[0], (x, y)))
+        return Plan(STEP, key=int(np.nonzero(p.duel.next[here] == square)[0][0]))
+
+    def searched(self, p):
+        """The next step of the search for the wand when a monster is about (solver.Search). None: there is no danger, and the
+        quickest order is the best one (Guesses.order), or nothing can be reached."""
+        s, guesses = p.scene, p.root.guesses
+        if not self.solving or not self.hunting or guesses is None or guesses.what != WAND or not (s.alive[0].any() or p.hidden):
+            return None
+        exits = tuple((int(a), int(b)) for a, b, on in zip(s.ex[0], s.ey[0], s.exits[0]) if on)
+        # Blocks of 3 x 3 squares: the likeliest one of each stands for all.
+        places, chance = guesses.places, guesses.chance / guesses.chance.sum()
+        block, which = np.unique(places.y // 3 * W + places.x // 3, return_inverse=True)
+        mass, order = np.bincount(which.ravel(), chance), np.argsort(-chance, kind='stable')
+        picks = order[np.unique(which.ravel()[order], return_index=True)[1]]
+        picks, mass = picks[mass > 0.005], mass[mass > 0.005]
+        if not len(picks):
+            return None
+        walk = places.carve(picks)
+        if np.count_nonzero(walk == FLOOR) > MANY // 2:
+            return None
+        if p.hunt is None or p.hunt_of[1] != exits or not np.array_equal(p.hunt_of[0], walk):
+            ground = np.where((walk == FLOOR) & (s.terrain[0] == UNKNOWN), FLOOR, s.terrain[0])
+            p.hunt, p.hunt_of = Duel(self.physics, ground, Ways(walk, p.shut), exits, None, True, self.sweeps, p.dark), (walk, exits)
+        ways, here = p.hunt.ways, int(p.hunt.ways.index[s.y[0], s.x[0]])
+        monsters = self.monsters(p, ways)
+        if not monsters or here == len(ways.x):
+            return None
+        view = s.terrain[0].copy()                     # what the player will see from there: also squares that are probably floor are free
+        likely = self.physics.model.floor_chance(places) > 0.5
+        view[places.y[likely], places.x[likely]] = FLOOR
+        view[(walk == FLOOR) & (view == UNKNOWN)] = FLOOR
+        squares = ways.index[places.y[picks], places.x[picks]]
+        search = Search(p.hunt, self.spread(monsters, len(ways.x)), list(zip(squares.tolist(), (mass / mass.sum()).tolist())), self.sight(ways, view, p.dark))
+        before = None if p.door is None else search.bits(np.maximum(np.abs(places.x[picks] - p.door[0]), np.abs(places.y[picks] - p.door[1])) <= 2)
+        best = search.best(here, before)
+        if best is None or best[0] <= 0:
+            return None
+        value, room, square = best
+        if room is None:
+            p.door = None
+        else:
+            goal = picks[max(search.numbers(room), key=lambda k: mass[k])]
+            p.door = int(places.x[goal]), int(places.y[goal])
+        self.totals['searched'] = self.totals.get('searched', 0) + 1
+        return Plan(STEP, key=int(np.nonzero(p.hunt.next[here] == square)[0][0]))
 
     def by_rules(self, p):
         """The next move by the rules (Dream.guide), as a plan."""
@@ -737,7 +875,7 @@ class PlanningAgent:
 def parse(spec):
     """'plan:agent=...,model=...,copies=4' -> settings; model: a file, 'real', 'rule' or 'none'."""
     settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(',') if item)
-    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, search=int, again=int, parallel=int, width=int, safe=int, solve=int, sweeps=int, rules=int, seed=int)
+    kinds = dict(agent=str, model=str, copies=int, horizon=int, every=int, squares=int, margin=float, doubt=float, search=int, again=int, parallel=int, width=int, safe=int, solve=int, hunt=int, sweeps=int, rules=int, seed=int)
     unknown = set(settings) - set(kinds)
     if unknown or 'agent' not in settings:
         raise ValueError(f'Planning needs agent=...; unknown settings: {sorted(unknown)}')

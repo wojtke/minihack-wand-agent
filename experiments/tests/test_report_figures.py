@@ -27,8 +27,8 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
         path.write_text(json.dumps(dict(levels=rows)))
     for s in seeds:
         for kind in 'easypro', 'all':
-            for k, name in enumerate(('none', 'rule', 'rules', 'solver')):
-                evaluation(runs / ('planning' if name == 'solver' else 'ladder') / f'{kind}-s{s}-{name}.json', 0.2 + 0.18 * k)
+            for k, name in enumerate(('none', 'rule', 'rules', 'fight', 'solver')):
+                evaluation(runs / ('planning' if name == 'solver' else 'ladder') / f'{kind}-s{s}-{name}.json', 0.2 + 0.15 * k)
                 if name != 'rule':
                     evaluation(runs / 'study-race' / f'{kind}-s{s}-{name}.json', 0.2 + 0.18 * k, [f'Arena:race={r}' for r in range(-2, 5)])
         for path, chance in {f'control/easypro-s{s}/eval': 0.3, f'apprentice-eval/easypro-s{s}-alone': 0.5,

@@ -22,9 +22,9 @@ SEEDS = 1, 2, 3
 FEW = 0, 10_000, 100_000   # moves that the weaker models learn from; the others from 1 000 000
 GROUPS = 'agents', 'models', 'pilots', 'trials', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
 TRIAL = 360_000_000   # first game of the trials that decide about settings: never the official games (100 000 000 and on)
-# The planner: exact play against known monsters in the learned model, simple rules for the rest; and the older one, that
-# imagines whole games.
-SOLVER, RULES, ROLLOUTS = dict(copies=0, solve=1), dict(copies=0), dict(copies=4, horizon=30)
+# The planner: exact play against known monsters in the learned model, and whole walks while they or the wand are out of sight; the
+# same, but rules look for the wand (FIGHT); rules alone; and the older one, that imagines whole games.
+SOLVER, FIGHT, RULES, ROLLOUTS = dict(copies=0, solve=1), dict(copies=0, solve=1, hunt=0), dict(copies=0), dict(copies=4, horizon=30)
 # MuZero lost to the same training without search. What is the cause? Each trial takes one part away.
 PILOT = '--replay 1 --updates 16 --columns 7 --entropy 0.01 --shared 0 --learning-rate 0.00025 --max-grad-norm 0.5'
 PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 # no search: PPO, the control
@@ -99,8 +99,8 @@ class Queue:
         separate, so the most important player comes first."""
         agent, model = self.agent(run), self.model_file(run)
         self.compare(run, dict(solver=self.player(agent, model, **SOLVER)), [f'model-{run}'])
-        self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'), rules=self.player(agent, model, **RULES)),
-                     [f'model-{run}'], folder='ladder')
+        self.compare(run, dict(none=self.player(agent, 'none'), rule=self.player(agent, 'rule'), rules=self.player(agent, model, **RULES),
+                               fight=self.player(agent, model, **FIGHT)), [f'model-{run}'], folder='ladder')
 
     def controls(self, run, seed):
         """Does the planner need a trained agent at all? (Without a trained model: see lessons.)"""
@@ -234,7 +234,8 @@ def fill(queue, a):
         queue.use(a.planning_code)
         for run in every[:-1]:
             agent, model = queue.agent(run), queue.model_file(run)
-            queue.compare(run, dict(solver=queue.player(agent, model, **SOLVER), rules=queue.player(agent, model, **RULES), none=queue.player(agent, 'none')),
+            queue.compare(run, dict(solver=queue.player(agent, model, **SOLVER), none=queue.player(agent, 'none'),
+                                    rules=queue.player(agent, model, **RULES), fight=queue.player(agent, model, **FIGHT)),
                           [f'model-{run}'], games=60, folder='trials', first=TRIAL)
 
     def planning():
