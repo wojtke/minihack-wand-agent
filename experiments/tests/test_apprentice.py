@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from wand_agent import apprentice
-from wand_agent.apprentice import Lesson, batch, learn, lessons_for, losses, pad, play, teachers
+from wand_agent.apprentice import Lesson, batch, exam, learn, lessons_for, losses, pad, play, teachers
 from wand_agent.env import AgentEnv
 from wand_agent.features import obs_dim
 from wand_agent.planning import AGENT, SHOT, WALK, Execution, Plan, Player, load
@@ -123,6 +123,32 @@ class ApprenticeTests(unittest.TestCase):
         for x in chosen:   # where the network is to stay as it is, nothing counts as said by the planner
             self.assertEqual(bool(pad([(x, 1.0)])['planned'].any()), follow[x.level])
 
+    def test_a_kept_agent_teaches_where_the_planner_does_not(self):
+        other, lessons = policy(7), []
+        for x in self.lessons:
+            lessons.append(copy(x))
+            lessons[-1].round = 1
+        follow, kept = {level: level == LEVELS[0] for level in LEVELS}, dict.fromkeys(LEVELS, other)
+        chosen = lessons_for(lessons, 2, follow, kept)
+        self.assertEqual(len(chosen), len(lessons))   # its advice never changes, so the lessons of earlier rounds count as well
+        for x in chosen:
+            b = pad([(x, 1.0)])
+            says = other.sequence(b['inputs'], other.initial_state(1))[0][:, 0].detach().numpy()
+            same = np.abs(b['logits'][:, 0].numpy() - says).max() < 1e-4
+            self.assertEqual((same, bool(b['planned'].any())), (not x.follow, x.follow and bool(x.planned.any())))
+        flipped = lessons_for(lessons, 3, dict.fromkeys(LEVELS, True), kept)   # later the planner is the better one after all
+        for x in flipped:
+            np.testing.assert_array_equal(pad([(x, 1.0)])['logits'][:, 0].numpy(), x.logits)
+
+    def test_the_exam_is_the_same_for_every_agent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder, f'{i}.npz') for i in range(2)]
+            for path in paths:
+                save_model(self.net, path)
+            marks = [exam((str(path), ['Easy', 'Arena'], 3, [0, 13])) for path in paths]
+        self.assertEqual(marks[0], marks[1])
+        self.assertEqual({level: games for level, (_, games) in marks[0].items()}, dict(Easy=3, Arena=3))
+
     def test_a_shot_that_was_not_fired_is_forgotten_but_a_walk_goes_on(self):
         env = AgentEnv('Arena', text=True)
         env.reset(1)
@@ -150,6 +176,14 @@ class ApprenticeTests(unittest.TestCase):
             self.assertTrue(all(torch.equal(a, b) for a, b in zip(last.parameters(), second.parameters())))
             self.assertFalse(torch.equal(last.actor.weight, self.net.actor.weight))
             self.assertEqual(load(f'plan:agent={folder}/out/latest.npz,model={folder}/model.npz').rewards['death_penalty'], 1.0)
+            save_model(policy(3), Path(folder, 'other.npz'))
+            with mock.patch('sys.argv', ['apprentice', '--agent', f'{folder}/out/latest.npz', '--model', f'{folder}/model.npz', '--moves', '100',
+                                         '--rounds', '1', '--updates', '2', '--workers', '1', '--plan', 'copies=1,horizon=2', '--exam', '2',
+                                         '--keep', f'{folder}/agent/latest.npz', f'{folder}/other.npz', '--out', f'{folder}/second']):
+                apprentice.main()
+            marks = json.loads(Path(folder, 'second', 'exam.json').read_text())
+            self.assertEqual(len(marks['marks']), 2)
+            self.assertIn(marks['best']['Medium'], marks['marks'])
 
 
 if __name__ == '__main__':

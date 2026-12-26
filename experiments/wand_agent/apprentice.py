@@ -12,6 +12,8 @@ Here the search is the planner of planning.py with the learned screen model. In 
    was where the planner agreed with it. Its critic learns the training rewards that the planner's games brought.
    The planner is not the better player everywhere: on a map that the agent knows by heart it may be worse. On levels where
    it does not win clearly more of its games than the agent, the network stays as it is (teachers()).
+   "As it is" changes a little in every round, though, and what was lost does not come back. With --keep the agents given
+   there teach on these levels, on each of them the one that wins most: so the best player of every level is the teacher.
 
 The result is an ordinary checkpoint: it plays without any planning, and the next round (or planning.py) can use it
 for better imagined games.
@@ -29,7 +31,9 @@ import torch
 from torch.nn import functional as F
 from torch.nn.utils import clip_grad_norm_
 
+from .agents import load_agent
 from .env import AgentEnv
+from .evaluate import play_games
 from .planning import Player, PlanningAgent
 from .ppo import DEFAULTS, PackedInputs, env_options, length_groups, load_model, save_model
 from .screen_model import ScreenModel
@@ -44,7 +48,7 @@ class Lesson:
         self.level, self.watched, self.won, self.follow = level, watched, won, True   # follow: is the planner the teacher here?
         self.inputs = PackedInputs(np.stack(inputs))
         self.said, self.planned = np.array(said, np.int64), np.array(planned, bool)
-        self.logits = np.array(logits, np.float32)
+        self.logits, self.advice = np.array(logits, np.float32), None   # advice: what another agent would have done (lessons_for)
         self.returns, following = np.full(len(steps), np.nan, np.float32), 0.0
         if not watched:
             for t in reversed(range(len(steps))):
@@ -124,8 +128,8 @@ def pad(games):
                weight=np.zeros((steps, n), np.float32))
     for i, (x, weight) in enumerate(games):
         out['inputs'][:len(x), i], out['weight'][:len(x), i] = x.inputs.unpack(), weight
-        for name in ('said', 'logits', 'returns'):
-            out[name][:len(x), i] = getattr(x, name)
+        out['said'][:len(x), i], out['returns'][:len(x), i] = x.said, x.returns
+        out['logits'][:len(x), i] = x.logits if x.follow or x.advice is None else x.advice
         out['planned'][:len(x), i] = x.planned & x.follow
     return {name: torch.from_numpy(v) for name, v in out.items()}
 
@@ -144,12 +148,25 @@ def teachers(won):
     return out
 
 
-def lessons_for(every, number, follow):
+def exam(job):
+    """How many of its games does an agent win by itself? {level: (won, games)}; the same training maps for every agent."""
+    path, levels, games, seed = job
+    torch.set_num_threads(1)
+    agent, first = load_agent(f'plan:agent={path},model=none'), int(np.random.default_rng(seed).integers(100_000_000 - games))
+    return {level: (sum(row['success'] for row in play_games(agent, level, range(first, first + games))), games) for level in levels}
+
+
+def lessons_for(every, number, follow, kept=None):
     """The lessons of all rounds, as in DAgger. Where the network is to stay as it is, only those of this round: the older ones
-    tell what an older network would have done."""
-    chosen = [x for x in every if follow[x.level] or x.round == number]
+    tell what an older network would have done. kept: {level: the network that teaches where the planner does not}; its advice is
+    the same in every round, so there all lessons count, too."""
+    chosen = [x for x in every if follow[x.level] or kept or x.round == number]
     for x in chosen:
         x.follow = follow[x.level]
+        if kept and not x.follow and x.advice is None:
+            net = kept[x.level]
+            with torch.no_grad():
+                x.advice = net.sequence(torch.from_numpy(x.inputs.unpack())[:, None], net.initial_state(1))[0][:, 0].numpy()
     return chosen
 
 
@@ -212,6 +229,9 @@ def main():
     p.add_argument('--agent', type=Path, required=True, help='Checkpoint to start from; config.json must be next to it')
     p.add_argument('--model', type=Path, required=True, help='Screen model (screen_model.py)')
     p.add_argument('--levels', nargs='+', help='Default: the levels the agent was trained on')
+    p.add_argument('--keep', nargs='+', type=Path, default=[], help='Agents that teach on the levels where the planner is not clearly better than '
+                   'they are, usually the one to start from. Default: there the network stays as it is')
+    p.add_argument('--exam', type=int, default=200, help='Games per level that show how good the agents of --keep are')
     p.add_argument('--moves', type=int, default=500_000, help='Per round')
     p.add_argument('--rounds', type=int, default=2)
     p.add_argument('--updates', type=int, default=4000, help='Gradient steps per round')
@@ -234,6 +254,13 @@ def main():
     torch.set_num_threads(1)
     agent, start, every = a.agent, time.monotonic(), []   # every: the lessons of all rounds, as in DAgger
     planner = dict.fromkeys(levels, (0, 0))               # its games so far: (won, played)
+    if a.keep:
+        with mp.get_context('spawn').Pool(min(a.workers, len(a.keep))) as pool:
+            marks = pool.map(exam, [(str(path), levels, a.exam, [a.seed, 13]) for path in a.keep])
+        best = {l: max(range(len(marks)), key=lambda i: marks[i][l][0]) for l in levels}   # of equals the first
+        (a.out / 'exam.json').write_text(json.dumps(dict(marks={str(path): m for path, m in zip(a.keep, marks)},
+                                                         best={l: str(a.keep[i]) for l, i in best.items()}), indent=2) + '\n')
+        nets = [load_model(path) for path in a.keep]
     for number in range(1, a.rounds + 1):
         jobs = [(str(agent), str(a.model), config, levels, a.moves // a.workers, a.watch, settings, [a.seed, 11, number, i])
                 for i in range(a.workers)]
@@ -250,8 +277,9 @@ def main():
         every += lessons
         for level, (wins, games) in row['won']['planner'].items():   # the planner plays alike in all rounds, the agent does not
             planner[level] = planner[level][0] + wins, planner[level][1] + games
-        row['follow'] = teachers(dict(planner=planner, agent=row['won']['agent']))
-        row.update(learn(net, lessons_for(every, number, row['follow']), a.updates, np.random.default_rng([a.seed, 12, number])), seconds=round(time.monotonic() - start))
+        row['follow'] = teachers(dict(planner=planner, agent={l: marks[best[l]][l] for l in levels} if a.keep else row['won']['agent']))
+        chosen = lessons_for(every, number, row['follow'], {l: nets[best[l]] for l in levels} if a.keep else None)
+        row.update(learn(net, chosen, a.updates, np.random.default_rng([a.seed, 12, number])), seconds=round(time.monotonic() - start))
         agent = a.out / f'round-{number}.npz'
         save_model(net, agent)
         save_model(net, a.out / 'latest.npz')

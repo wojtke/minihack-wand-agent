@@ -22,6 +22,8 @@ SEEDS = 1, 2, 3
 FEW = 0, 10_000, 100_000   # moves that the weaker models learn from; the others from 1 000 000
 GROUPS = 'agents', 'models', 'pilots', 'trials', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
 BATCH = 14 * 128   # moves in one iteration of PPO
+# What the planner uses of the screen model: which of these parts does it lack on maps that its model has not seen?
+PARTS = 'pace', 'player', 'monster', 'ray', 'bounce', 'goal', 'harm', 'place'
 STUCK = ['all-s3', 'nopeek-s3']   # their entropy was below 0.6 after 2-3M moves; does the planner get them going again?
 TRIAL = 360_000_000   # first game of the trials that decide about settings: never the official games (100 000 000 and on)
 # The planner: exact play against known monsters in the learned model, and whole walks while they or the wand are out of sight; the
@@ -92,13 +94,14 @@ class Queue:
         """An agent that looks ahead, as evaluate.py wants it."""
         return ','.join([f'plan:agent={agent}', f'model={source}', *(f'{k}={v}' for k, v in settings.items())])
 
-    def model(self, run, steps=1_000_000, name=None):
-        """A screen model learned from so many moves of a finished agent."""
+    def model(self, run, steps=1_000_000, name=None, agent=None, levels='', after=None):
+        """A screen model learned from so many moves of a finished agent, on the levels it was trained on if none are given."""
         name = name or run
         out = self.model_file(name)
         self.add(f'model-{name}', [
-            f'{self.python} -m wand_agent.screen_model --agent {self.agent(run)} --steps {steps} '
-            f'--updates 20000 --workers 1 --out {out}'], [out, out.with_suffix('.json')], after=[run])
+            f'{self.python} -m wand_agent.screen_model --agent {agent or self.agent(run)} --steps {steps} '
+            + (f'--levels {levels} ' if levels else '') + f'--updates 20000 --workers 1 --out {out}'],
+            [out, out.with_suffix('.json')], after=after or [run])
 
     def compare(self, name, players, after, levels=LEVELS, games=200, folder='planning', first=None, **settings):
         """players: {label: model for evaluate.py}, all on the same games -> <folder>/<name>-<label>.json"""
@@ -161,17 +164,44 @@ class Queue:
         self.compare(run, dict(none=self.player(agent, 'none'), rules=self.player(agent, model, **RULES), solver=self.player(agent, model, **SOLVER)),
                      [f'model-{run}'], RACES, games, 'study-race')
 
+    def parts(self, run, other, games=100):
+        """Which part of the model does not carry over to a new kind of map? One part at a time comes from `other`, whose model knows all maps
+        (all: the whole model does; but-place: all of it except the expectation of what lies where nobody has looked yet)."""
+        own, strange, swapped = self.model_file(run), self.model_file(other), lambda label: self.runs / 'swapped' / f'{run}-{label}.npz'
+        files = {part: (own, strange, part) for part in PARTS} | {'but-place': (strange, own, 'place')}
+        self.add(f'swap-{run}', [f'{self.python} tools/swap_part.py --model {model} --other {source} --parts {part} --out {swapped(label)}'
+                                 for label, (model, source, part) in files.items()], [swapped(label) for label in files],
+                 after=[f'model-{run}', f'model-{other}'])
+        self.compare(run, {label: self.player(self.agent(run), model, **SOLVER) for label, model in
+                           [('all', strange), *((label, swapped(label)) for label in files)]}, [f'swap-{run}'], 'Peek4 Peek6', games, 'study-parts')
+
     # --- learning from the planner; as a control as many moves of ordinary training on the same levels ---
 
-    def apprentice(self, run, moves=250_000, rounds=4, workers=2):
-        """Both are measured after every round; the last measurement has more games and more levels."""
-        out, model, plan = self.runs / 'apprentice' / run, self.model_file(run), ','.join(f'{k}={v}' for k, v in SOLVER.items())
+    def taught(self, name, agent, model, after, keep=(), moves=250_000, rounds=4, workers=2):
+        """An agent learns from its planner. It is measured after every round; the last measurement has more games and more levels."""
+        out, plan = self.runs / 'apprentice' / name, ','.join(f'{k}={v}' for k, v in SOLVER.items())
+        self.add(f'learn-{name}', [
+            f'{self.python} -m wand_agent.apprentice --agent {agent} --model {model} --levels {TRAINED} --moves {moves} --rounds {rounds} '
+            f'--workers {workers} --plan {plan} ' + (f'--keep {" ".join(map(str, keep))} ' if keep else '') + f'--out {out}'],
+            [out], after=after, cpu=10 * workers, memory=4 * workers)
+        self.compare(name, dict(alone=out / 'latest.npz'), [f'learn-{name}'], folder='apprentice-eval')
+        self.compare(name, {f'{n * moves // 1000}k': out / f'round-{n}.npz' for n in range(1, rounds)}, [f'learn-{name}'], TRAINED, 100, 'apprentice-curve')
+        return out / 'latest.npz'
+
+    def second(self, run):
+        """Where the planner is not the better player, the agent as it was at the start teaches (--keep). Then the whole circle once more: the
+        student's own games, on all maps now, teach a new model, and the planner with this model teaches the student. The control goes on for
+        as many moves with the old model, which has seen Easy-Pro only."""
+        start, old, new = self.agent(run), self.model_file(run), self.model_file(f'{run}-second')
+        first = self.taught(f'{run}-keep', start, old, [f'model-{run}'], [start])
+        self.model(run, name=f'{run}-second', agent=first, levels=TRAINED, after=[f'learn-{run}-keep'])
+        self.compare(f'{run}-second', dict(solver=self.player(first, new, **SOLVER)), [f'model-{run}-second'])
+        self.taught(f'{run}-second', first, new, [f'model-{run}-second'], [start, first])
+        self.taught(f'{run}-more', first, old, [f'learn-{run}-keep'], [start, first])
+
+    def apprentice(self, run, moves=250_000, rounds=4):
+        self.taught(run, self.agent(run), self.model_file(run), [f'model-{run}'], moves=moves, rounds=rounds)
         later = [(n, f'{n * moves // 1000}k') for n in range(1, rounds)]
-        self.add(f'learn-{run}', [
-            f'{self.python} -m wand_agent.apprentice --agent {self.agent(run)} --model {model} --levels {TRAINED} --moves {moves} --rounds {rounds} '
-            f'--workers {workers} --plan {plan} --out {out}'], [out], after=[f'model-{run}'], cpu=10 * workers, memory=4 * workers)
-        self.compare(run, dict(alone=out / 'latest.npz'), [f'learn-{run}'], folder='apprentice-eval')
-        self.compare(run, {label: out / f'round-{n}.npz' for n, label in later}, [f'learn-{run}'], TRAINED, 100, 'apprentice-curve')
         self.train('all', int(run.split('-s')[1]), run, f'--steps {moves * rounds} --save-every {moves}', [run], self.agent(run), 'control')
         self.compare(run, {label: self.runs / 'control' / run / f'step-{saved(n * moves):09d}.npz' for n, label in later},
                      [f'control-{run}'], TRAINED, 100, 'control-curve')
@@ -276,6 +306,8 @@ def fill(queue, a):
             queue.depth(f'easypro-s{seed}')
         for run in every:
             queue.race(run)
+        for seed in SEEDS:
+            queue.parts(f'easypro-s{seed}', f'all-s{seed}')
 
     def student():
         queue.use(a.planning_code)
@@ -283,6 +315,7 @@ def fill(queue, a):
             queue.apprentice(run)
         for seed in SEEDS:
             queue.same_time(f'easypro-s{seed}')
+            queue.second(f'easypro-s{seed}')
 
     def muzero():
         queue.use(a.planning_code)
