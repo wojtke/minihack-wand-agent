@@ -199,6 +199,18 @@ class Queue:
         self.taught(f'{run}-second', first, new, [f'model-{run}-second'], [start, first])
         self.taught(f'{run}-more', first, old, [f'learn-{run}-keep'], [start, first])
 
+    def polish(self, run, millions=20):
+        """Has the planner anything left to teach to an agent that ordinary training has brought as far as it gets? A new model from the games of
+        this agent, the planner with it (the trial games decide which agent plays the test set), and its lessons. The control: once more
+        as much time of ordinary training."""
+        name, start, earlier = f'{run}-{millions}m', self.runs / f'control{millions}' / run / 'latest.npz', f'control{millions}-{run}'
+        self.model(run, name=name, agent=start, levels=TRAINED, after=[earlier])
+        solver = self.player(start, self.model_file(name), **SOLVER)
+        self.compare(name, dict(solver=solver), [f'model-{name}'])
+        self.compare(name, dict(solver=solver, none=self.player(start, 'none')), [f'model-{name}'], games=60, folder='trials', first=TRIAL)
+        self.taught(name, start, self.model_file(name), [f'model-{name}'], [start, self.agent(run)])
+        self.train('all', int(run.split('-s')[1]), run, f'--steps {millions}000000 --save-every 1000000', [earlier], start, f'control{2 * millions}')
+
     def apprentice(self, run, moves=250_000, rounds=4):
         self.taught(run, self.agent(run), self.model_file(run), [f'model-{run}'], moves=moves, rounds=rounds)
         later = [(n, f'{n * moves // 1000}k') for n in range(1, rounds)]
@@ -313,9 +325,11 @@ def fill(queue, a):
         queue.use(a.planning_code)
         for run in [f'easypro-s{seed}' for seed in SEEDS] + STUCK:
             queue.apprentice(run)
+        for run in [f'easypro-s{seed}' for seed in SEEDS] + STUCK:
+            queue.same_time(run)
         for seed in SEEDS:
-            queue.same_time(f'easypro-s{seed}')
             queue.second(f'easypro-s{seed}')
+            queue.polish(f'easypro-s{seed}')
 
     def muzero():
         queue.use(a.planning_code)
