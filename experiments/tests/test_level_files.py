@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from wand_agent.env import AgentEnv
-from wand_agent.evaluate import level_name, play_games
+from wand_agent.evaluate import level_name, numbers, play_games
 from wand_agent.agents import load_agent
 from wand_agent.maps import LevelFile, level_knobs, map_for
 
@@ -55,6 +55,22 @@ class LevelFileTests(unittest.TestCase):
             report = json.loads(Path(folder, 'out.json').read_text())
         self.assertEqual(set(report['levels']), {'test0', 'test1'})
         self.assertTrue(all(e['steps'] <= 30 for level in report['levels'].values() for e in level['episodes']))
+
+    def test_a_list_of_seeds_gives_the_same_games_as_a_range(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'seeds.txt').write_text('seeds: 100000002,\n17\n')
+            command = [sys.executable, '-W', 'ignore', '-m', 'wand_agent.evaluate', '--model', 'checkpoints/shared-best.npz', '--levels', 'Hard', 'Arena',
+                       '--workers', '2']
+            subprocess.run([*command, '--seeds', '100000001', f'{folder}/seeds.txt', '--out', f'{folder}/list.json'], cwd=ROOT, check=True, capture_output=True)
+            subprocess.run([*command, '--seed-start', '100000001', '--games', '2', '--out', f'{folder}/range.json'], cwd=ROOT, check=True, capture_output=True)
+            listed, ranged = (json.loads(Path(folder, f'{name}.json').read_text()) for name in ('list', 'range'))
+        self.assertEqual(listed['seeds'], [100000001, 100000002, 17])
+        for level in ('Hard', 'Arena'):
+            self.assertEqual(listed['levels'][level]['games'], 3)
+            self.assertEqual(listed['levels'][level]['episodes'][:2], ranged['levels'][level]['episodes'])
+        for bad in (['5', '5'], [], ['nothing.txt'], [str(2**31)]):
+            with self.assertRaises((ValueError, OSError)):
+                numbers(bad)
 
 
 class KnobTests(unittest.TestCase):

@@ -102,11 +102,13 @@ python -m wand_agent.evaluate --model search:model=runs/muzero/x/latest.npz,simu
 python -m wand_agent.apprentice --agent runs/x/latest.npz --model runs/models/x.npz --out runs/apprentice/x
 ```
 
-**Levels from files.** `evaluate` plays any MiniHack des-file, e.g. a test set. `safe=1` lets the planner go on as the agent on a map that it cannot handle and counts such cases (`planner.failed` in the output).
+**A test set.** `evaluate` plays any MiniHack des-file, any environment by its name, and any list of seeds. `safe=1` lets the planner go on as the agent on a map that it cannot handle and counts such cases (`planner.failed` in the output). A seed means the same as in `MiniHack(seeds=[...])`, that is `env.seed(s, s, reseed=False)`; `env.reset(seed=s)` alone does not seed the game in this version of NLE.
 
 ```sh
-python -m wand_agent.evaluate --level-files tests/*.des --horizon 400 --games 20 \
-    --model plan:agent=runs/x/latest.npz,model=runs/models/x.npz,safe=1 --out runs/test-set.json
+MODEL=plan:agent=runs/x/latest.npz,model=runs/models/x.npz,copies=0,solve=1,safe=1
+python -m wand_agent.evaluate --model $MODEL --level-files tests/*.des --horizon 400 --games 20 --out runs/test-files.json
+python -m wand_agent.evaluate --model $MODEL --levels Hard Pro --seeds seeds.txt --out runs/test-seeds.json
+python -m wand_agent.evaluate --model $MODEL --levels MiniHack-WoD-Pro-Full-v0 --seeds 1 2 3 --out runs/test-names.json
 ```
 
 ## Watch games and training runs

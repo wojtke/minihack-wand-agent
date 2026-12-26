@@ -6,6 +6,10 @@ Levels are evaluated in parallel processes; results do not depend on --workers.
 
 Levels from files (MiniHack des-files, e.g. a test set):
     python -m wand_agent.evaluate --model runs/x/latest.npz --level-files tests/*.des --horizon 400 --games 20 --out runs/test.json
+A list of games instead of a range of seeds (numbers, or files with numbers):
+    python -m wand_agent.evaluate --model runs/x/latest.npz --levels Hard Pro --seeds seeds.txt --out runs/test.json
+A seed means the same as in MiniHack(seeds=[...]), that is env.seed(s, s, reseed=False). env.reset(seed=s) alone does not seed
+the game in this version of NLE.
 Other MiniHack environments by name:
     python -m wand_agent.evaluate --model runs/x/latest.npz --levels MiniHack-Room-Dark-15x15-v0 --games 20 --out runs/room.json
 """
@@ -14,6 +18,7 @@ import hashlib
 import json
 import math
 import multiprocessing as mp
+import re
 from pathlib import Path
 
 import gymnasium as gym
@@ -71,12 +76,22 @@ def play_games(agent, level, seeds):
     return rows
 
 
+def numbers(words):
+    """Seeds from the command line: numbers, or files with numbers (between them anything that is not a digit)."""
+    seeds = []
+    for word in words:
+        seeds += [int(word)] if word.isdigit() else [int(n) for n in re.findall(r'\d+', Path(word).read_text())]
+    if not seeds or len(set(seeds)) < len(seeds) or max(seeds) >= 2**31:
+        raise ValueError('Seeds must be different numbers below 2**31')
+    return seeds
+
+
 def evaluate_level(args):
-    model, level, seed_start, games, sample = args
+    model, level, seeds, sample = args
     torch.set_num_threads(1)
     # Same agent seed for every level, so a level's result does not depend on the others.
-    agent = load_agent(model, seed=seed_start, sample=sample)
-    rows = play_games(agent, level, range(seed_start, seed_start+games))
+    agent, games = load_agent(model, seed=seeds[0], sample=sample), len(seeds)
+    rows = play_games(agent, level, seeds)
     wins = sum(row['success'] for row in rows)
     extra = dict(planner=agent.totals) if hasattr(agent, 'totals') else {}
     return level if isinstance(level, str) else level.name, dict(extra, games=games, wins=wins, success_rate=wins/games,
@@ -90,6 +105,8 @@ def main():
     p.add_argument('--model', default='checkpoints/shared-best.npz', help="Checkpoint path or 'random'")
     p.add_argument('--games', type=int, default=100)
     p.add_argument('--seed-start', type=int, default=100_000_000)
+    p.add_argument('--seeds', nargs='+', help='Play these games instead of --games from --seed-start: numbers, or files with numbers. '
+                                              'Seeds below 100000000 belong to the training: an agent may have seen such a game')
     p.add_argument('--levels', nargs='+', type=level_name, default=list(LEVELS),
                    help="Original levels and/or generated map levels (maps.MAP_LEVELS), also with other knobs: 'Arena:race=0'")
     p.add_argument('--level-files', nargs='+', type=Path, help='MiniHack des-files to play instead of --levels')
@@ -101,10 +118,14 @@ def main():
     a = p.parse_args()
     if a.games <= 0 or a.seed_start < 100_000_000 or a.seed_start+a.games > 2**31:
         p.error('Use positive games and held-out seeds in [100000000, 2**31)')
+    try:
+        seeds = numbers(a.seeds) if a.seeds else range(a.seed_start, a.seed_start+a.games)
+    except (OSError, ValueError) as e:
+        p.error(f'--seeds: {e}')
     if a.workers <= 0: p.error('Use at least one worker')
     if a.out.exists(): p.error('Output already exists; choose a new --out')
     if a.sample and ':' in a.model: p.error('--sample is only for a checkpoint: a planner chooses by itself')
-    report = dict(model=a.model, games_per_level=a.games, seed_start=a.seed_start, bonus=0,
+    report = dict(model=a.model, games_per_level=len(seeds), **(dict(seeds=seeds) if a.seeds else dict(seed_start=a.seed_start)), bonus=0,
                   policy='sample' if a.sample else 'greedy', levels={})
     files = [Path(part.split('=')[-1]) for part in a.model.partition(':')[2].split(',')] if ':' in a.model else [Path(a.model)]
     hashes = {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files if f.is_file()}
@@ -117,7 +138,7 @@ def main():
         from .maps import LevelFile
         levels = [LevelFile(str(f), a.horizon, a.autopickup) for f in a.level_files]
         if len({level.name for level in levels}) < len(levels): p.error('Level files need different names')
-    jobs = [(a.model, level, a.seed_start, a.games, a.sample) for level in levels]
+    jobs = [(a.model, level, seeds, a.sample) for level in levels]
     with mp.get_context('spawn').Pool(min(a.workers, len(jobs))) as pool:
         for level, result in pool.imap(evaluate_level, jobs):
             report['levels'][level] = result
