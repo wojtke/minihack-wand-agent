@@ -52,6 +52,7 @@ POLISH = {
     'games won, mean of 7 levels': 'wygrane gry, średnia z 7 poziomów', 'games won, mean of 14 levels': 'wygrane gry, średnia z 14 poziomów',
     'control: PPO alone': 'kontrola: samo PPO', 'weak target': 'słaby cel', 'imitates itself': 'naśladuje siebie', 'search only plays': 'tylko gra',
     'search only teaches': 'tylko cel', 'only the difference': 'tylko różnica', 'search plays and teaches': 'gra i cel',
+    '… only when it is loud': '… tylko głośne rady', '… only when it is quiet': '… tylko ciche rady', '… loud, 5 times as strong': '… głośne, 5 razy silniej',
     'only the difference, 5 times as strong': 'tylko różnica, 5 razy silniej', 'as published': 'jak w oryginale', 'before': 'na starcie',
     'moves from which the model was learned': 'kroki, z których uczono model',
     'spare turns of the player in the race to the wand': 'zapas tur gracza w wyścigu do różdżki',
@@ -375,7 +376,7 @@ def maps(plt, runs):
 
 
 TRIALS = dict(none='control: PPO alone', weak='weak target', self='imitates itself', behave='search only plays', target='search only teaches',
-              advice='only the difference', both='search plays and teaches', advice5='only the difference, 5 times as strong', pure='as published')
+              advice='only the difference', loud='… only when it is loud', quiet='… only when it is quiet', loud5='… loud, 5 times as strong', both='search plays and teaches', advice5='only the difference, 5 times as strong', pure='as published')
 
 
 def trials(plt, runs):

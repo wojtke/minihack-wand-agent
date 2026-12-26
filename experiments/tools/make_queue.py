@@ -36,6 +36,9 @@ PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 #
               target='--gradient 1 --simulations 16 --limit 1 --imitate 1 --act network',
               advice='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 1 --act network',   # only what the search would change is taught
               advice5='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 5 --act network',  # the same, louder: the search changes little
+              loud='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 1 --advice-from 0.2 --act network',    # in the fight the search is right …
+              quiet='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 1 --advice-to 0.2 --act network',     # … on the way to the stairs it is not
+              loud5='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 5 --advice-from 0.2 --act network',
               both='--gradient 1 --simulations 16 --limit 1 --imitate 1',      # the search plays and teaches
               pure='--gradient 0 --simulations 24 --considered 4 --imitate 1')   # as published: no policy gradient, no limit
 

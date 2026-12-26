@@ -227,6 +227,15 @@ class LearningTests(unittest.TestCase):
         self.assertGreater(float(after['input 3', 'advice'][3]), 0.26)
         self.assertLess(float(after['input 3', 'advice'][3]), float(after['input 3', 'not clipped'][3]) - 0.2)
         self.assertLess(float(after['input 3', 'advice'][0]), 0.25)
+        for limits, learned in ((dict(advice_from=0.2), True), (dict(advice_to=0.2), False), (dict(advice_from=0.3), False)):   # its size is 0.217
+            net.load_state_dict(weights)
+            c = dict(unroll=4, unroll_share=1.0, rng=rng, gradient=0, clip_coef=0.2, imitate=0., advice=1., entropy=0., shared=0, max_grad_norm=1.0, **limits)
+            optimizer = torch.optim.Adam(net.agent.parameters(), 3e-3)
+            for _ in range(20):
+                step(net, optimizer, losses(net, draw([roll], [(0, i) for i in range(n)]), c), c)
+            with torch.no_grad():
+                _, h, _ = net.observe(roll['obs'], tuple(x[None] for x in roll['state']), roll['first'])
+                self.assertEqual(float(net.predict(h)[0].softmax(-1).mean((0, 1))[3]) > 0.255, learned, limits)
 
     def test_the_model_can_learn_without_changing_the_agent(self):
         steps, n, t = 16, 8, torch.from_numpy

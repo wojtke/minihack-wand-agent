@@ -27,6 +27,7 @@ the search change the policy by a factor of e at most, so that a wrong value of 
 Imitation is also a brake: the target is close to the policy of a moment ago, so it pulls back what the gradient has just taught.
 --advice 1 --imitate 0 has no brake. Only what the search would change counts: the clipped gain of PPO, not for the input that was
 played but for all of them, with the advantages that the model has found. Where the search agrees with the policy, nothing is taught.
+--advice-from 0.2 teaches only loud advice (the size is the standard deviation of these advantages), --advice-to 0.2 only quiet advice.
 --act network: the network chooses the inputs, as in PPO, and the search only gives a target to learn from.
 --shared 0: the losses of the model do not change the agent, whose features and memory the model uses.
 
@@ -327,6 +328,11 @@ def unroll(net, start, actions, rewards, ends, features, policy, returns):
     return {name: value / k for name, value in sums.items()}
 
 
+def taught(size, c):
+    """Which advice is taught? By its size, the standard deviation of the advantages under the policy."""
+    return (size >= c.get('advice_from', 0.0)) & (size < c.get('advice_to', 1e9))
+
+
 def losses(net, batch, c):
     """batch: dict of [T, N] tensors (obs, first, actions, rewards, ends, policy, advantages, returns) and state, the memory before it."""
     e, h, m = net.observe(batch['obs'], batch['state'], batch['first'])
@@ -344,7 +350,8 @@ def losses(net, batch, c):
         found = found - (old.exp() * found).sum(-1, keepdim=True)   # how much better than the policy itself is each input?
         ratio = (log_p - old).exp()
         gain = torch.minimum(ratio * found, ratio.clamp(1 - c['clip_coef'], 1 + c['clip_coef']) * found)
-        out['advice'] = -(old.exp() * gain).sum(-1).mean()
+        size = (old.exp() * found ** 2).sum(-1).sqrt()
+        out['advice'] = -(taught(size, c) * (old.exp() * gain).sum(-1)).mean()
     # Unroll the model from a part of the real steps, all at once.
     steps, n = batch['actions'].shape
     k = c['unroll']
@@ -442,7 +449,7 @@ def teach_model(net, lessons, updates, c, rng, batch=512):
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
                 num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
-                gradient=0.0, imitate=1.0, advice=0.0, entropy=0.0, limit=0.0, act='search', shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000,
+                gradient=0.0, imitate=1.0, advice=0.0, advice_from=0.0, advice_to=1e9, entropy=0.0, limit=0.0, act='search', shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000,
                 log_every=10, keep_lessons=0)
 
 
@@ -573,7 +580,7 @@ def train(c, out, agent=None):
                             own=np.zeros((steps, n, envs.n_actions), np.float32),
                             values=np.zeros((steps, n), np.float32), log_p=np.zeros((steps, n), np.float32),
                             state=(np.concatenate([g.h for g in groups]), np.concatenate([g.m for g in groups])))
-                changed = moved = 0
+                changed = moved = loud = 0
                 for t in range(steps):
                     for g in groups:
                         if t:
@@ -585,7 +592,10 @@ def train(c, out, agent=None):
                                                    1.0, c['considered'], c['trust'], c['limit'])
                         changed += int((policy.argmax(1) != logits.argmax(1)).sum())
                         own = log_softmax(logits)
-                        moved += float((policy * (np.log(np.maximum(policy, 1e-12)) - own)).sum())
+                        gap = np.log(np.maximum(policy, 1e-12)) - own
+                        moved += float((policy * gap).sum())
+                        gap -= (np.exp(own) * gap).sum(1, keepdims=True)
+                        loud += int(taught(np.sqrt((np.exp(own) * gap ** 2).sum(1)), c).sum())
                         # What the input is drawn from is the "old policy" of PPO.
                         drawn_from = own if c['act'] == 'network' else np.log(np.maximum(policy, 1e-6))
                         if c['act'] == 'network':
@@ -631,7 +641,7 @@ def train(c, out, agent=None):
                 seconds = time.monotonic() - started
                 row = dict(iteration=iteration, global_step=global_step, seconds=round(seconds, 1), sps=round(global_step / seconds),
                            learning_rate=optimizer.param_groups[0]['lr'], model_only=model_only, search_changes=round(changed / batch_size, 3),
-                           search_kl=round(moved / batch_size, 5),
+                           search_kl=round(moved / batch_size, 5), advice_taught=round(loud / batch_size, 3),
                            **{k: round(float(np.mean(v)), 5) for k, v in stats.items()})
                 metrics.write(json.dumps(row) + '\n')
                 if iteration % c['log_every'] == 0 or iteration == iterations:
