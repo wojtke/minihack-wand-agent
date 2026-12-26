@@ -41,7 +41,7 @@ POLISH = {
     'its planner': 'jego planista',
     'turns looked ahead': 'tury w przód',
     'all 14 levels': 'wszystkie 14 poziomów', 'only Easy–Pro': 'tylko Easy–Pro', 'without River': 'bez River', 'without Peek': 'bez Peek',
-    'the ten new kinds of maps': 'dziesięć nowych rodzajów map', 'million moves': 'mln kroków', 'games won': 'wygrane gry',
+    'the ten new kinds of maps': 'dziesięć nowych rodzajów map', 'seed': 'ziarno', 'million moves': 'mln kroków', 'games won': 'wygrane gry',
     'games won in training': 'wygrane gry w treningu', 'agent alone': 'sam agent', 'planning': 'planowanie', 'rule': 'reguła',
     'rule: walk to the wand, then to the stairs': 'reguła: idź do różdżki, potem do schodów',
     'planning in the learned model': 'planowanie w wyuczonym modelu', 'planning in copies of the real game': 'planowanie w kopiach prawdziwej gry',
@@ -49,7 +49,10 @@ POLISH = {
     'learning from the planner': 'uczenie się od planisty', 'MuZero, 10M moves': 'MuZero, 10 mln kroków',
     'without looking ahead': 'bez patrzenia w przód', 'with planning (MuZero: with its search)': 'z planowaniem (MuZero: z przeszukiwaniem)',
     'imagined games per plan': 'wyobrażone gry na plan', 'steps looked ahead': 'kroki w przód',
-    'games won, mean of 7 levels': 'wygrane gry, średnia z 7 poziomów',
+    'games won, mean of 7 levels': 'wygrane gry, średnia z 7 poziomów', 'games won, mean of 14 levels': 'wygrane gry, średnia z 14 poziomów',
+    'control: PPO alone': 'kontrola: samo PPO', 'weak target': 'słaby cel', 'imitates itself': 'naśladuje siebie', 'search only plays': 'tylko gra',
+    'search only teaches': 'tylko cel', 'only the difference': 'tylko różnica', 'search plays and teaches': 'gra i cel',
+    'only the difference, 5 times as strong': 'tylko różnica, 5 razy silniej', 'as published': 'jak w oryginale', 'before': 'na starcie',
     'moves from which the model was learned': 'kroki, z których uczono model',
     'spare turns of the player in the race to the wand': 'zapas tur gracza w wyścigu do różdżki',
     'Easy–Pro': 'Easy–Pro', 'new kinds of maps': 'nowe rodzaje map', 'whole pool': 'cała pula', 'training maps per level': 'mapy treningowe na poziom',
@@ -109,26 +112,26 @@ def line(axis, x, runs, color, label, marker='o'):
 # --- the figures; each returns None as long as its results are missing ----------------------------------
 
 def learning(plt, runs):
-    """Win share in training games of the 12 runs."""
+    """Win share in training games, one line per training: a mean would hide that some of them get stuck."""
     curves = defaultdict(dict)   # kind -> training seed -> {group: values per million moves}
     for kind, _, _ in KINDS:
         for folder in sorted((runs / 'generalization').glob(f'{kind}-s*')):
             curves[kind][seed_of(folder)] = shares(folder / 'episodes.jsonl')
     if not any(curves.values()):
         return None
-    figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.6), sharey=True)
-    for axis, (group, title) in zip(axes, (('Easy-Pro', 'Easy, Medium, Hard, Pro'), ('new maps', say('the ten new kinds of maps')))):
-        for kind, label, color in KINDS:
-            series = [c[group] for c in curves[kind].values() if group in c]
-            if series:
-                length = min(map(len, series))
-                line(axis, np.arange(length) + 0.5, [s[:length] for s in series], color, say(label), marker=None)
-        axis.set_title(title)
+    kinds = [kind for kind in KINDS if any('new maps' in c for c in curves[kind[0]].values())]
+    figure, axes = plt.subplots(1, len(kinds), figsize=(6.6, 2.3), sharey=True, squeeze=False, gridspec_kw=dict(wspace=0.08))
+    for axis, (kind, label, color) in zip(axes[0], kinds):
+        for seed, c in sorted(curves[kind].items()):
+            y = c.get('new maps', [])
+            axis.plot(np.arange(len(y)) + 0.5, y, color=color, linewidth=1.6)
+            if len(y) and y[-1] < 70:   # name the ones that fell behind
+                axis.annotate(f'{say("seed")} {seed}', (len(y) - 0.5, y[-1]), xytext=(0, 4), textcoords='offset points', ha='right', fontsize=8.5, color=INK)
+        axis.set_title(say(label))
         axis.set_xlabel(say('million moves'))
-        axis.set_xlim(left=0)
+        axis.set_xlim(0, 30)
         percent(axis)
-    axes[0].set_ylabel(say('games won in training'))
-    axes[1].legend(*axes[0].get_legend_handles_labels(), loc='upper left', bbox_to_anchor=(1.01, 1.0))
+    axes[0][0].set_ylabel(say('games won in training'))
     return figure
 
 
@@ -371,6 +374,34 @@ def maps(plt, runs):
     return figure if any(drawn) else None
 
 
+TRIALS = dict(none='control: PPO alone', weak='weak target', self='imitates itself', behave='search only plays', target='search only teaches',
+              advice='only the difference', both='search plays and teaches', advice5='only the difference, 5 times as strong', pure='as published')
+
+
+def trials(plt, runs):
+    """MuZero, one change at a time: what is left of 1M moves of PPO when the search plays or teaches?"""
+    wins = lambda name: rates(found(runs / 'pilots-eval' / f'{name}-s*-0.json'), GROUPS['Easy-Pro'] + GROUPS['new maps'])
+    data = {name: wins(name) for name in TRIALS if wins(name)}
+    if 'none' not in data:
+        return None
+    figure, axis = plt.subplots(figsize=(4.6, 0.27 * len(data) + 0.6))
+    axis.axvspan(min(data['none']), max(data['none']), color=GRID, linewidth=0)
+    for y, name in enumerate(data):
+        dots(axis, [(y, data[name])], GRAY if name == 'none' else BLUE)
+    start = wins('start')
+    if start:
+        axis.axvline(np.mean(start), color=INK, linewidth=1, linestyle='--')
+        axis.annotate(say('before'), (np.mean(start), -0.5), xytext=(-4, 0), textcoords='offset points', ha='right', va='top', fontsize=8.5, color=INK)
+    axis.set_yticks(range(len(data)), [say(TRIALS[name]) for name in data])
+    axis.set_ylim(len(data) - 0.5, -0.6)
+    axis.tick_params(axis='y', labelcolor=INK)
+    axis.grid(axis='y', visible=False)
+    percent(axis, 'x')
+    axis.set_xlim(0, 80)
+    axis.set_xlabel(say('games won, mean of 14 levels'))
+    return figure
+
+
 def judges(plt, runs):
     """Which model knows what one key press leads to?"""
     files = sorted((runs / 'judge').glob('*.json'))
@@ -558,7 +589,7 @@ def worth(plt, runs, level='ArenaPillars', seed=400_000_003):
 SIGNS = (('player', BLUE, 'o', 6.5), ('wand', ORANGE, '*', 10), ('minotaur', INK, '^', 7), ('stairs', AQUA, 's', 6))
 
 FIGURES = dict(kinds=kinds, worth=worth, learning=learning, ladder=ladder, planning=planning, endings=endings, more=more, lessons=lessons,
-               race=race, maps=maps, judges=judges, rules=rules, forecast=forecast)
+               race=race, maps=maps, trials=trials, judges=judges, rules=rules, forecast=forecast)
 
 
 def main():

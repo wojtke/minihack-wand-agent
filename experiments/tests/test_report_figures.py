@@ -9,6 +9,7 @@ from unittest import mock
 import numpy as np
 
 from tools import report_figures as figures
+from tools import report_tables as tables
 from wand_agent.screen_model import ScreenModel
 
 
@@ -36,6 +37,8 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
                              **{f'study-lessons/easypro-s{s}-{name}-{moves}': 0.1 * k for name in ('rules', 'solver') for k, moves in enumerate(('0k', '10k', '100k', '1000k'), 3)},
                              **{f'study-depth/easypro-s{s}-depth{n}': 0.3 + 0.01 * n for n in (1, 2, 4, 8, 16, 32)}}.items():
             evaluation(runs / f'{path}.json', chance)
+        for k, name in enumerate(('start', *reversed(figures.TRIALS))):
+            evaluation(runs / 'pilots-eval' / f'{name}-s{s}-0.json', 0.1 + 0.04 * k)
         for name, chance in dict(maps10=0.2, maps100=0.4, maps1000=0.6, all=0.7).items():
             evaluation(runs / 'generalization' / f'{name}-s{s}' / 'eval.json', chance)
         for kind, _, _ in figures.KINDS:
@@ -73,6 +76,22 @@ class FigureTests(unittest.TestCase):
             for language in 'en', 'pl':
                 self.assertEqual(self.draw(Path(folder, 'runs'), Path(folder, language), '--lang', language),
                                  {f'{n}.{kind}' for n in figures.FIGURES for kind in ('pdf', 'png')})
+
+    def test_tables(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runs = Path(folder)
+            for kind in tables.KINDS:
+                for seed in 1, 2:
+                    path = runs / 'generalization' / f'{kind}-s{seed}' / 'eval.json'
+                    path.parent.mkdir(parents=True)
+                    path.write_text(json.dumps(dict(levels={level: dict(episodes=[
+                        dict(seed=s, success=level not in figures.GROUPS['new maps'] or tables.to_the_right(level, s) or (seed == 2 and s % 2 == 0))
+                        for s in range(8)]) for level in figures.LEVELS})))
+            rows = {row.split(' & ')[0]: row.split(' & ')[1:] for row in tables.trainings(runs)}
+            self.assertEqual(rows['Easy'], ['100'] * 8)
+            self.assertEqual(rows['River'][4:6], [rf'\textit{{{x}}}' for x in rows['River'][:2]])   # never seen by the third kind of agents
+            self.assertEqual([len(r) for r in rows.values()], [8] * (len(figures.LEVELS) + 2))
+            self.assertTrue(all(row.split(' & ')[1:] == ['100', '0'] for row in tables.sides(runs) if 'ziarno 1' in row))
 
     def test_shares_count_complete_blocks_and_every_level_the_same(self):
         with tempfile.TemporaryDirectory() as folder:
