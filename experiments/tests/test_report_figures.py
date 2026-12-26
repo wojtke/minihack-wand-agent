@@ -92,6 +92,18 @@ class FigureTests(unittest.TestCase):
             self.assertEqual(rows['River'][4:6], [rf'\textit{{{x}}}' for x in rows['River'][:2]])   # never seen by the third kind of agents
             self.assertEqual([len(r) for r in rows.values()], [8] * (len(figures.LEVELS) + 2))
             self.assertTrue(all(row.split(' & ')[1:] == ['100', '0'] for row in tables.sides(runs) if 'ziarno 1' in row))
+            (runs / 'pilots-eval').mkdir()
+            ends = [(True, 'TASK_SUCCESSFUL'), (True, 'ABORTED'), (True, 'DEATH'), (True, 'TASK_SUCCESSFUL'), (False, 'DEATH')]
+            for seed in 1, 2:
+                (runs / 'pilots-eval' / f'none-s{seed}-0.json').write_text(json.dumps(dict(levels={level: dict(episodes=[
+                    dict(killed=killed, end_status=end, success=end == 'TASK_SUCCESSFUL') for killed, end in ends[seed - 1:]]) for level in figures.LEVELS})))
+            self.assertEqual(list(tables.trials(runs)), ['none (2) & 75--80 & 33--50 & 25--33'])
+            (runs / 'judge').mkdir()   # two inputs; the search is right when it changes much and wrong when it changes little
+            rows = [dict(monster=big, wand=True, values={'policy': [3.0, 3.0], 'search x, 16': [0.5 + s, 0.5 - s], 'real': [[1.0, 0.0], [0.0, 0.0]]})
+                    for s, big in ((0.3, True), (-0.02, False))]
+            (runs / 'judge' / 'x.json').write_text(json.dumps(dict(rows=rows)))
+            said = dict(row.split(' & ') for row in tables.advice(runs))
+            self.assertEqual((said['from 0.2 (1)'], said['below 0.2 (1)']), (r'$+1.00 \pm 0.00$', r'$-1.00 \pm 0.00$'))
 
     def test_shares_count_complete_blocks_and_every_level_the_same(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -2,9 +2,12 @@
 
     python tools/report_tables.py trainings     # games won (%) of every training on every level
     python tools/report_tables.py sides         # new maps with the stairs to the right or to the left of the start
+    python tools/report_tables.py trials        # MuZero trials on the new maps: minotaur killed, and what came of it
+    python tools/report_tables.py advice        # is the advice of MuZero's search right? (situations of judge_moves.py)
 """
 # // START GENAI — Claude, 26.12.2026
 import argparse
+import json
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -60,7 +63,43 @@ def sides(runs):
             yield f'{KINDS[kind]}, ziarno {seed} & {share(won["right"])} & {share(won["left"])}'
 
 
-TABLES = dict(trainings=trainings, sides=sides)
+def trials(runs):
+    """Of the games on the new maps, how many with a killed minotaur? Of these, how many ended on the stairs, how many ran out of time?"""
+    for name in ('start', 'none', 'weak', 'self', 'behave', 'target', 'advice', 'loud', 'quiet', 'loud5', 'both', 'advice5', 'pure'):
+        cells = []
+        for path in sorted((runs / 'pilots-eval').glob(f'{name}-s*-0.json')):
+            levels = json.loads(path.read_text())['levels']
+            games = [game for level in GROUPS['new maps'] for game in levels[level]['episodes']]
+            killed = [game for game in games if game['killed']]
+            cells.append((len(killed) / len(games), np.mean([game['success'] for game in killed]), np.mean([game['end_status'] == 'ABORTED' for game in killed])))
+        if cells:
+            span = lambda x: '--'.join(dict.fromkeys((share([min(x)]), share([max(x)]))))
+            yield f'{name} ({len(cells)}) & ' + ' & '.join(span(x) for x in zip(*cells))
+
+
+def advice(runs, simulations=16, loud=0.2):
+    """What the search would change (advantages under the policy) against the true worth of the inputs: correlation, weighted by the policy."""
+    found = []
+    for path in sorted((runs / 'judge').glob('*.json')):
+        for row in json.loads(path.read_text())['rows']:
+            values = {name: np.array(value, float) for name, value in row['values'].items()}
+            own = values['policy'] - np.log(np.exp(values['policy'] - values['policy'].max()).sum()) - values['policy'].max()
+            search = next(value for name, value in values.items() if name.startswith('search') and name.endswith(f' {simulations}'))
+            truth, chance = np.array(row['values']['real'])[:, ::2].mean(1), np.exp(own)
+            a, b = (x - (chance * x).sum() for x in (np.log(np.maximum(search, 1e-12)) - own, truth))
+            size, spread = ((chance * x ** 2).sum() ** 0.5 for x in (a, b))
+            found.append((size, (chance * a * b).sum() / (size * spread) if min(size, spread) > 1e-9 else 0.0, row['monster'], row['wand']))
+    size, right, monster, wand = (np.array(x) for x in zip(*found))
+    thirds, far = np.quantile(size, [1 / 3, 2 / 3]), wand & ~monster
+    for name, which in (('all', size >= 0), ('quietest third', size < thirds[0]), ('loudest third', size >= thirds[1]), (f'from {loud}', size >= loud),
+                        (f'below {loud}', size < loud), ('monster in view', monster), ('monster in view, loud', monster & (size >= loud)),
+                        ('wand in hand, no monster in view', far), ('wand in hand, no monster in view, quiet', far & (size < loud))):
+        if which.any():
+            yield f'{name} ({which.sum()}) & ${right[which].mean():+.2f} \\pm {right[which].std() / which.sum() ** 0.5:.2f}$'
+    yield f'sizes at the thirds & {thirds[0]:.2f} and {thirds[1]:.2f}'
+
+
+TABLES = dict(trainings=trainings, sides=sides, trials=trials, advice=advice)
 
 
 def main():
