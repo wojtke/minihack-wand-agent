@@ -154,7 +154,7 @@ class Queue:
 
     # --- learning from the planner; as a control as many moves of ordinary training on the same levels ---
 
-    def apprentice(self, run, moves=250_000, rounds=4, workers=4):
+    def apprentice(self, run, moves=250_000, rounds=4, workers=2):
         """Both are measured after every round; the last measurement has more games and more levels."""
         out, model, plan = self.runs / 'apprentice' / run, self.model_file(run), ','.join(f'{k}={v}' for k, v in SOLVER.items())
         later = [(n, f'{n * moves // 1000}k') for n in range(1, rounds)]

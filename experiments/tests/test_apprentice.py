@@ -108,8 +108,10 @@ class ApprenticeTests(unittest.TestCase):
         self.assertLess(report['after']['value'], report['before']['value'])
 
     def test_the_better_player_teaches(self):
-        won = dict(planner=dict(Pro=(9, 24), Arena=(101, 105), Easy=(10, 10)), agent=dict(Pro=(8, 11), Arena=(1, 95), Easy=(12, 12)))
-        self.assertEqual(teachers(won), dict(Pro=False, Arena=True, Easy=False))
+        won = dict(planner=dict(Pro=(9, 24), Arena=(101, 105), Easy=(10, 10), Hard=(59, 70), Ring=(285, 300), Horde2=(0, 0)),
+                   agent=dict(Pro=(8, 11), Arena=(1, 95), Easy=(12, 12), Hard=(61, 82), Ring=(85, 100), Horde2=(3, 9)))
+        # Hard: better by a tenth, but that may be luck; Ring: the same difference in more games
+        self.assertEqual(teachers(won), dict(Pro=False, Arena=True, Easy=False, Hard=False, Ring=True, Horde2=False))
         old, new = [], []
         for number, group in ((1, old), (2, new)):
             for x in self.lessons:

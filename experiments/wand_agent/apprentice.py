@@ -11,7 +11,7 @@ Here the search is the planner of planning.py with the learned screen model. In 
 2. The network learns to play the planner's input where the planner followed a plan of its own, and to stay as it
    was where the planner agreed with it. Its critic learns the training rewards that the planner's games brought.
    The planner is not the better player everywhere: on a map that the agent knows by heart it may be worse. On levels where
-   it has not won a larger share of its games than the agent, the network stays as it is (teachers()).
+   it does not win clearly more of its games than the agent, the network stays as it is (teachers()).
 
 The result is an ordinary checkpoint: it plays without any planning, and the next round (or planning.py) can use it
 for better imagined games.
@@ -131,9 +131,17 @@ def pad(games):
 
 
 def teachers(won):
-    """{level: does the network learn from the planner there?} won: {'planner' or 'agent': {level: (games won, games)}}"""
-    rate = lambda player, level: won[player][level][0] / max(1, won[player][level][1])
-    return {level: rate('planner', level) > rate('agent', level) for level in won['planner']}
+    """{level: does the network learn from the planner there?} won: {'planner' or 'agent': {level: (games won, games)}}
+    Only if the planner is clearly the better player: by more than two standard errors. To copy an equal costs something, too."""
+    def rate(player, level):
+        wins, games = won[player][level]
+        share = (wins + 1) / (games + 2)
+        return share, share * (1 - share) / (games + 2)
+    out = {}
+    for level in won['planner']:
+        (planner, a), (agent, b) = rate('planner', level), rate('agent', level)
+        out[level] = planner - agent > 2 * (a + b) ** 0.5
+    return out
 
 
 def lessons_for(every, number, follow):
@@ -225,6 +233,7 @@ def main():
     (a.out / 'config.json').write_text(json.dumps({**config, 'apprentice': {k: str(v) for k, v in vars(a).items()}}, indent=2) + '\n')
     torch.set_num_threads(1)
     agent, start, every = a.agent, time.monotonic(), []   # every: the lessons of all rounds, as in DAgger
+    planner = dict.fromkeys(levels, (0, 0))               # its games so far: (won, played)
     for number in range(1, a.rounds + 1):
         jobs = [(str(agent), str(a.model), config, levels, a.moves // a.workers, a.watch, settings, [a.seed, 11, number, i])
                 for i in range(a.workers)]
@@ -239,7 +248,9 @@ def main():
         for x in lessons:
             x.round = number
         every += lessons
-        row['follow'] = teachers(row['won'])
+        for level, (wins, games) in row['won']['planner'].items():   # the planner plays alike in all rounds, the agent does not
+            planner[level] = planner[level][0] + wins, planner[level][1] + games
+        row['follow'] = teachers(dict(planner=planner, agent=row['won']['agent']))
         row.update(learn(net, lessons_for(every, number, row['follow']), a.updates, np.random.default_rng([a.seed, 12, number])), seconds=round(time.monotonic() - start))
         agent = a.out / f'round-{number}.npz'
         save_model(net, agent)
