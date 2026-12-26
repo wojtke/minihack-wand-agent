@@ -22,6 +22,7 @@ SEEDS = 1, 2, 3
 FEW = 0, 10_000, 100_000   # moves that the weaker models learn from; the others from 1 000 000
 GROUPS = 'agents', 'models', 'pilots', 'trials', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
 BATCH = 14 * 128   # moves in one iteration of PPO
+STUCK = ['all-s3', 'nopeek-s3']   # their entropy was below 0.6 after 2-3M moves; does the planner get them going again?
 TRIAL = 360_000_000   # first game of the trials that decide about settings: never the official games (100 000 000 and on)
 # The planner: exact play against known monsters in the learned model, and whole walks while they or the wand are out of sight; the
 # same, but rules look for the wand (FIGHT); rules alone; and the older one, that imagines whole games.
@@ -264,8 +265,8 @@ def fill(queue, a):
 
     def student():
         queue.use(a.planning_code)
-        for seed in SEEDS:
-            queue.apprentice(f'easypro-s{seed}')
+        for run in [f'easypro-s{seed}' for seed in SEEDS] + STUCK:
+            queue.apprentice(run)
 
     def muzero():
         queue.use(a.planning_code)

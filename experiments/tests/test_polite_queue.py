@@ -129,8 +129,23 @@ class PoliteQueueTests(unittest.TestCase):
     def test_jobs_with_their_own_needs(self):
         with tempfile.TemporaryDirectory() as folder:
             log, _ = self.run_queue(folder, [job('small', 0.8), job('large', 0.1, cpu=50), job('small2', 0.1)], [(5, 10, True, False)])
-            self.assertLess(log.index('started small2'), log.index('started large'))   # what fits goes first
             self.assertLess(log.index('finished small '), log.index('started large'))
+            self.assertLess(log.index('started large'), log.index('started small2'))   # no overtaking, or large would wait for ever
+
+    def test_a_job_that_never_fits_does_not_hold_up_the_others(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(polite_queue.Queue, 'log', autospec=True, side_effect=polite_queue.Queue.log) as log:
+                with self.assertRaises(StopIteration):
+                    path = Path(folder, 'queue.json')
+                    path.write_text(json.dumps(dict(limits=dict(LIMITS, night=60), cpu_per_job=20, memory_per_job=4,
+                                                    jobs=[job('giant', 0.1, cpu=70), job('small', 0.1)])))
+                    readings = iter([(5, 10, True, False)] * 20)
+                    with mock.patch.object(polite_queue, 'measure', lambda jobs: next(readings)), \
+                            mock.patch.object(polite_queue, 'SAMPLE', 0.05), mock.patch.object(polite_queue, 'SETTLE', 0.1):
+                        polite_queue.Queue(path).run()
+            text = ' '.join(c.args[1] for c in log.call_args_list)
+            self.assertIn('finished small', text)
+            self.assertNotIn('started giant', text)
 
     def test_stopping_a_queue_started_in_the_background_stops_its_jobs(self):
         """A shell starts background programs with Ctrl-C ignored; on 24.12.2026 the jobs therefore outlived the queue."""

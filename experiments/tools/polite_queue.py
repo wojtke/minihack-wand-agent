@@ -14,7 +14,8 @@ memory_per_job, or its own "cpu" and "memory"), or with what it takes now if tha
 are busy the jobs get less, and that must not look like room for more jobs. Other programs still go first: the
 jobs run at low priority, and nothing new starts while macOS reports that memory is short. Above the limit the
 newest job is paused and later continued. On battery every job is paused. A paused job keeps its place in memory
-and loses nothing. "after": names of jobs that must finish first.
+and loses nothing. "after": names of jobs that must finish first. Jobs start in the order of the list: when the next
+one needs more room than there is, it gets the room that becomes free, and smaller jobs behind it wait.
 
 On a Linux server that others use as well: "others": 35 pauses all jobs while other programs take more than 35% of the
 processor, and lets them go on when these have been quiet for a while (QUIET).
@@ -203,8 +204,9 @@ class Queue:
                         changed = time.monotonic()
                 elif settled and not short:
                     ready = [j for j in waiting if all(self.done.get(d) == 0 for d in j.get('after', []))
-                             and cpu + need(j['name'], 0) <= top and memory + need(j['name'], 1) <= top]
-                    if ready:
+                             and max(need(j['name'], 0), need(j['name'], 1)) <= top]
+                    # In order: small jobs do not overtake a large one, or it would never find enough room.
+                    if ready and cpu + need(ready[0]['name'], 0) <= top and memory + need(ready[0]['name'], 1) <= top:
                         self.start(ready[0])
                         changed = time.monotonic()
                 self.state.write_text(json.dumps(dict(
