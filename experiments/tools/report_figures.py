@@ -36,8 +36,8 @@ POLISH = {
     'trained on Easy–Pro': 'trening na Easy–Pro',
     'trained on all 14 levels': 'trening na 14 poziomach',
     '10k': '10 tys.', '100k': '100 tys.', '1M': '1 mln',
-    '1M more moves of ordinary training on all levels': '1 mln kroków zwykłego treningu na 14 poziomach',
-    '1M moves of learning from the planner': '1 mln kroków uczenia się od planisty',
+    'ordinary training (PPO)': 'zwykły trening (PPO)', '30M moves of ordinary training from nothing': '30 mln kroków zwykłego treningu od zera',
+    'ten new kinds of maps': 'dziesięć nowych rodzajów map', '250k': '250 tys.', '500k': '500 tys.', '750k': '750 tys.', 'moves': 'kroki',
     'its planner': 'jego planista',
     'turns looked ahead': 'tury w przód',
     'all 14 levels': 'wszystkie 14 poziomów', 'only Easy–Pro': 'tylko Easy–Pro', 'without River': 'bez River', 'without Peek': 'bez Peek',
@@ -277,24 +277,31 @@ def endings(plt, runs):
 
 
 def more(plt, runs):
-    """Can the agent take over what its planner does? One million more moves: ordinary training against learning from the planner."""
-    rows = (('agent alone', 'generalization/easypro-s*/eval.json', BLUE), ('1M more moves of ordinary training on all levels', 'control/easypro-s*/eval.json', BLUE),
-            ('1M moves of learning from the planner', 'apprentice-eval/easypro-s*-alone.json', AQUA), ('its planner', LADDER['solver'][2].format('easypro'), ORANGE))
-    data = [(say(label), found(runs / f), color) for label, f, color in rows]
-    if not data[2][1]:
-        return None
-    figure, axes = plt.subplots(1, 2, figsize=(6.6, 0.32 * len(data) + 0.8), sharey=True, gridspec_kw=dict(wspace=0.12))
-    for axis, (group, title) in zip(axes, (('Easy-Pro', 'Easy, Medium, Hard, Pro'), ('new maps', say('the ten new kinds of maps')))):
-        for i, (_, evaluations, color) in enumerate(data):
-            dots(axis, [(-i, rates(evaluations, GROUPS[group]) if evaluations else [])], color)
-        axis.set_title(title)
-        axis.set_yticks([-i for i in range(len(data))], [row[0] for row in data])
-        axis.tick_params(axis='y', labelcolor=INK)
-        axis.grid(axis='y', visible=False)
-        axis.set_ylim(0.5 - len(data), 0.5)
-        axis.set_xlabel(say('games won'))
-        percent(axis, 'x')
-    return figure
+    """Can the agent take over what its planner does? The agent alone after more and more moves: learning from the planner and ordinary
+    training, both from the same agent, which knows only Easy-Pro."""
+    ticks, start = ('0', '250k', '500k', '750k', '1000k'), 'generalization/easypro-s*/eval.json'
+    ways = (('learning from the planner', AQUA, 'apprentice-curve/easypro-s*-{}.json', 'apprentice-eval/easypro-s*-alone.json'),
+            ('ordinary training (PPO)', BLUE, 'control-curve/easypro-s*-{}.json', 'control/easypro-s*/eval.json'))
+    levels = (('ten new kinds of maps', GROUPS['new maps'], (('its planner', LADDER['solver'][2].format('easypro'), ORANGE),
+                                                             ('30M moves of ordinary training from nothing', 'generalization/all-s*/eval.json', GRAY))),
+              ('Easy–Pro', GROUPS['Easy-Pro'], ()))
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.5), sharey=True, gridspec_kw=dict(wspace=0.08))
+    drawn = False
+    for axis, (title, group, marks) in zip(axes, levels):
+        for label, color, some, last in ways:
+            drawn |= study(axis, ticks, lambda x: runs / (start if x == '0' else last if x == ticks[-1] else some.format(x)), group, color, label)
+        for label, files, color in marks:
+            data = rates(found(runs / files), group)
+            if data:
+                axis.axhline(np.mean(data), color=color, linewidth=1.4, linestyle='--')
+                axis.annotate(say(label), (0, np.mean(data)), xytext=(0, 3 if color == ORANGE else -10), textcoords='offset points', fontsize=8, color=INK)
+        axis.set_title(say(title))
+        axis.set_xticks(range(len(ticks)), [t if t == '0' else say('1M') if t == ticks[-1] else say(t) for t in ticks])
+        axis.set_xlabel(say('moves'))
+        percent(axis, 'y')
+    axes[0].set_ylabel(say('games won'))
+    axes[1].legend(loc='lower right')
+    return figure if drawn else None
 
 
 def study(axis, xs, files, levels, color, label):

@@ -21,6 +21,7 @@ RACES = ' '.join(f'Arena:race={r}' for r in range(-2, 5))   # moves of head star
 SEEDS = 1, 2, 3
 FEW = 0, 10_000, 100_000   # moves that the weaker models learn from; the others from 1 000 000
 GROUPS = 'agents', 'models', 'pilots', 'trials', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
+BATCH = 14 * 128   # moves in one iteration of PPO
 TRIAL = 360_000_000   # first game of the trials that decide about settings: never the official games (100 000 000 and on)
 # The planner: exact play against known monsters in the learned model, and whole walks while they or the wand are out of sight; the
 # same, but rules look for the wand (FIGHT); rules alone; and the older one, that imagines whole games.
@@ -33,6 +34,7 @@ PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 #
               weak='--gradient 1 --simulations 16 --limit 1 --imitate 0.1 --act network',   # the search teaches, but does not play
               target='--gradient 1 --simulations 16 --limit 1 --imitate 1 --act network',
               advice='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 1 --act network',   # only what the search would change is taught
+              advice5='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 5 --act network',  # the same, louder: the search changes little
               both='--gradient 1 --simulations 16 --limit 1 --imitate 1',      # the search plays and teaches
               pure='--gradient 0 --simulations 24 --considered 4 --imitate 1')   # as published: no policy gradient, no limit
 
@@ -152,13 +154,19 @@ class Queue:
 
     # --- learning from the planner; as a control as many moves of ordinary training on the same levels ---
 
-    def apprentice(self, run, moves=500_000, rounds=2, workers=4):
+    def apprentice(self, run, moves=250_000, rounds=4, workers=4):
+        """Both are measured after every round; the last measurement has more games and more levels."""
         out, model, plan = self.runs / 'apprentice' / run, self.model_file(run), ','.join(f'{k}={v}' for k, v in SOLVER.items())
+        later = [(n, f'{n * moves // 1000}k') for n in range(1, rounds)]
         self.add(f'learn-{run}', [
             f'{self.python} -m wand_agent.apprentice --agent {self.agent(run)} --model {model} --levels {TRAINED} --moves {moves} --rounds {rounds} '
             f'--workers {workers} --plan {plan} --out {out}'], [out], after=[f'model-{run}'], cpu=10 * workers, memory=4 * workers)
         self.compare(run, dict(alone=out / 'latest.npz'), [f'learn-{run}'], folder='apprentice-eval')
-        self.train('all', int(run.split('-s')[1]), run, f'--steps {moves * rounds}', [run], self.agent(run), 'control')
+        self.compare(run, {label: out / f'round-{n}.npz' for n, label in later}, [f'learn-{run}'], TRAINED, 100, 'apprentice-curve')
+        self.train('all', int(run.split('-s')[1]), run, f'--steps {moves * rounds} --save-every {moves}', [run], self.agent(run), 'control')
+        after = lambda n: -(-n * moves // BATCH) * BATCH   # PPO saves at the end of an iteration
+        self.compare(run, {label: self.runs / 'control' / run / f'step-{after(n):09d}.npz' for n, label in later},
+                     [f'control-{run}'], TRAINED, 100, 'control-curve')
 
     # --- MuZero ---
 

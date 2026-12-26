@@ -10,6 +10,8 @@ Here the search is the planner of planning.py with the learned screen model. In 
    (DAgger, Ross et al., 2011).
 2. The network learns to play the planner's input where the planner followed a plan of its own, and to stay as it
    was where the planner agreed with it. Its critic learns the training rewards that the planner's games brought.
+   The planner is not the better player everywhere: on a map that the agent knows by heart it may be worse. On levels where
+   it has not won a larger share of its games than the agent, the network stays as it is (teachers()).
 
 The result is an ordinary checkpoint: it plays without any planning, and the next round (or planning.py) can use it
 for better imagined games.
@@ -39,7 +41,7 @@ class Lesson:
 
     def __init__(self, level, steps, gamma, watched, won):
         inputs, said, planned, logits, rewards = zip(*steps)
-        self.level, self.watched, self.won = level, watched, won
+        self.level, self.watched, self.won, self.follow = level, watched, won, True   # follow: is the planner the teacher here?
         self.inputs = PackedInputs(np.stack(inputs))
         self.said, self.planned = np.array(said, np.int64), np.array(planned, bool)
         self.logits = np.array(logits, np.float32)
@@ -122,9 +124,25 @@ def pad(games):
                weight=np.zeros((steps, n), np.float32))
     for i, (x, weight) in enumerate(games):
         out['inputs'][:len(x), i], out['weight'][:len(x), i] = x.inputs.unpack(), weight
-        for name in ('said', 'planned', 'logits', 'returns'):
+        for name in ('said', 'logits', 'returns'):
             out[name][:len(x), i] = getattr(x, name)
+        out['planned'][:len(x), i] = x.planned & x.follow
     return {name: torch.from_numpy(v) for name, v in out.items()}
+
+
+def teachers(won):
+    """{level: does the network learn from the planner there?} won: {'planner' or 'agent': {level: (games won, games)}}"""
+    rate = lambda player, level: won[player][level][0] / max(1, won[player][level][1])
+    return {level: rate('planner', level) > rate('agent', level) for level in won['planner']}
+
+
+def lessons_for(every, number, follow):
+    """The lessons of all rounds, as in DAgger. Where the network is to stay as it is, only those of this round: the older ones
+    tell what an older network would have done."""
+    chosen = [x for x in every if follow[x.level] or x.round == number]
+    for x in chosen:
+        x.follow = follow[x.level]
+    return chosen
 
 
 def losses(net, b):
@@ -154,7 +172,7 @@ def learn(net, lessons, updates, rng, size=4096, learning_rate=3e-4, value_weigh
         check = np.random.default_rng(0)
         with torch.no_grad():
             rows = np.array([[float(v) for v in losses(net, b)] for _ in range(5) for b in batch(parts[1], size, check)])
-        return dict(policy=rows[:, 0].sum() / 5, value=rows[:, 1].sum() / 5, like_the_planner=rows[:, 2].sum() / rows[:, 3].sum())
+        return dict(policy=rows[:, 0].sum() / 5, value=rows[:, 1].sum() / 5, like_the_planner=rows[:, 2].sum() / max(rows[:, 3].sum(), 1e-9))
 
     report = dict(before=test(), checks=[])
     best, kept = report['before'].get('policy', np.inf), None
@@ -218,8 +236,11 @@ def main():
                    won={name: {l: [sum(x.won for x in lessons if x.level == l and x.watched == w), sum(x.level == l and x.watched == w for x in lessons)]
                                for l in levels} for name, w in (('planner', False), ('agent', True))})
         net = load_model(agent)
+        for x in lessons:
+            x.round = number
         every += lessons
-        row.update(learn(net, every, a.updates, np.random.default_rng([a.seed, 12, number])), seconds=round(time.monotonic() - start))
+        row['follow'] = teachers(row['won'])
+        row.update(learn(net, lessons_for(every, number, row['follow']), a.updates, np.random.default_rng([a.seed, 12, number])), seconds=round(time.monotonic() - start))
         agent = a.out / f'round-{number}.npz'
         save_model(net, agent)
         save_model(net, a.out / 'latest.npz')

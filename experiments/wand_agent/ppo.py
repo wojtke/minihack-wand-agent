@@ -610,6 +610,7 @@ def main():
                    help='With --adaptive-levels: least share of training steps per level (default 0.05)')
     p.add_argument('--init-from', type=Path, help='Start from the weights of a PPO checkpoint with the same network '
                    '(curriculum); the optimizer and the RND networks start fresh')
+    p.add_argument('--save-every', type=int, help='Moves between two checkpoints')
     p.add_argument('--resume', action='store_true',
                    help='Go on with the run in --out if it was interrupted (nothing to do if it is finished). First the policy plays '
                         'resume_warmup iterations without learning, which are not counted: they fill the memory of won games and, if only '
@@ -628,7 +629,7 @@ def main():
                        ('visit_bonus', a.visit_bonus), ('bonus_cap', a.bonus_cap),
                        ('on_item', a.on_item), ('text', a.text), ('mirror_maps', a.mirror_maps), ('adaptive_levels', a.adaptive_levels),
                        ('map_pool', a.map_pool), ('map_count', a.map_count), ('env_workers', a.env_workers),
-                       ('min_level_share', a.min_level_share)):
+                       ('min_level_share', a.min_level_share), ('save_every', a.save_every)):
         if value is not None:
             c[key] = value
     if a.init_from:

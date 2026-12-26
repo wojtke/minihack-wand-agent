@@ -40,7 +40,7 @@ class MakeQueueTests(unittest.TestCase):
             self.assertEqual(set(own) - set(cleaned), set(goes_on), job['name'])
             earlier = waits[job['name']] = set().union(*({a} | waits[a] for a in job.get('after', [])))
             for path in re.findall(rf'{self.folder}/runs/[^\s",;]+', script):
-                path = re.sub(r'/(latest|step-\d+)\.npz$', '', path)
+                path = re.sub(r'/(latest|step-\d+|round-\d+)\.npz$', '', path)
                 if path not in own + cleaned and not path.endswith('map-pool'):
                     self.assertIn(made[path], earlier, f'{job["name"]} needs {path}')
             for path in set(own + cleaned):   # a job may write a file into a folder that it moved aside before

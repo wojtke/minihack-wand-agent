@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from wand_agent import apprentice
-from wand_agent.apprentice import Lesson, batch, learn, losses, play
+from wand_agent.apprentice import Lesson, batch, learn, lessons_for, losses, pad, play, teachers
 from wand_agent.env import AgentEnv
 from wand_agent.features import obs_dim
 from wand_agent.planning import AGENT, SHOT, WALK, Execution, Plan, Player, load
@@ -106,6 +106,20 @@ class ApprenticeTests(unittest.TestCase):
         self.assertLess(report['after']['policy'], 0.5 * report['before']['policy'])
         self.assertEqual(report['after']['policy'], min(c['policy'] for c in report['checks']))   # the best one is kept
         self.assertLess(report['after']['value'], report['before']['value'])
+
+    def test_the_better_player_teaches(self):
+        won = dict(planner=dict(Pro=(9, 24), Arena=(101, 105), Easy=(10, 10)), agent=dict(Pro=(8, 11), Arena=(1, 95), Easy=(12, 12)))
+        self.assertEqual(teachers(won), dict(Pro=False, Arena=True, Easy=False))
+        old, new = [], []
+        for number, group in ((1, old), (2, new)):
+            for x in self.lessons:
+                group.append(copy(x))
+                group[-1].round, group[-1].planned = number, np.ones(len(x), bool)
+        follow = {level: level == LEVELS[0] for level in LEVELS}
+        chosen = lessons_for(old + new, 2, follow)
+        self.assertEqual({(x.level, x.round) for x in chosen}, {(LEVELS[0], 1), (LEVELS[0], 2)} | {(level, 2) for level in LEVELS[1:]})
+        for x in chosen:   # where the network is to stay as it is, nothing counts as said by the planner
+            self.assertEqual(bool(pad([(x, 1.0)])['planned'].any()), follow[x.level])
 
     def test_a_shot_that_was_not_fired_is_forgotten_but_a_walk_goes_on(self):
         env = AgentEnv('Arena', text=True)

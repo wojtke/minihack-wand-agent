@@ -32,6 +32,7 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
                 if name != 'rule':
                     evaluation(runs / 'study-race' / f'{kind}-s{s}-{name}.json', 0.2 + 0.18 * k, [f'Arena:race={r}' for r in range(-2, 5)])
         for path, chance in {f'control/easypro-s{s}/eval': 0.3, f'apprentice-eval/easypro-s{s}-alone': 0.5,
+                             **{f'{way}-curve/easypro-s{s}-{n}k': 0.1 + n / 2500 for way in ('apprentice', 'control') for n in (250, 500, 750)},
                              **{f'study-lessons/easypro-s{s}-{name}-{moves}': 0.1 * k for name in ('rules', 'solver') for k, moves in enumerate(('0k', '10k', '100k', '1000k'), 3)},
                              **{f'study-depth/easypro-s{s}-depth{n}': 0.3 + 0.01 * n for n in (1, 2, 4, 8, 16, 32)}}.items():
             evaluation(runs / f'{path}.json', chance)
