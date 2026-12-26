@@ -36,7 +36,7 @@ POLISH = {
     'trained on Easy–Pro': 'trening na Easy–Pro',
     'trained on all 14 levels': 'trening na 14 poziomach',
     '10k': '10 tys.', '100k': '100 tys.', '1M': '1 mln',
-    'ordinary training (PPO)': 'zwykły trening (PPO)', '30M moves of ordinary training from nothing': '30 mln kroków zwykłego treningu od zera',
+    'ordinary training (PPO)': 'zwykły trening (PPO)', 'PPO from nothing, 30M moves': 'PPO od zera, 30 mln kroków',
     'ten new kinds of maps': 'dziesięć nowych rodzajów map', '250k': '250 tys.', '500k': '500 tys.', '750k': '750 tys.', 'moves': 'kroki',
     'its planner': 'jego planista',
     'turns looked ahead': 'tury w przód',
@@ -53,7 +53,7 @@ POLISH = {
     'control: PPO alone': 'kontrola: samo PPO', 'weak target': 'słaby cel', 'imitates itself': 'naśladuje siebie', 'search only plays': 'tylko gra',
     'search only teaches': 'tylko cel', 'only the difference': 'tylko różnica', 'search plays and teaches': 'gra i cel',
     '… only when it is loud': '… tylko głośne rady', '… only when it is quiet': '… tylko ciche rady', '… loud, 5 times as strong': '… głośne, 5 razy silniej',
-    'only the difference, 5 times as strong': 'tylko różnica, 5 razy silniej', 'as published': 'jak w oryginale', 'before': 'na starcie',
+    '… 5 times as strong': '… 5 razy silniej', 'as published': 'jak w oryginale', 'before': 'na starcie',
     'moves from which the model was learned': 'kroki, z których uczono model',
     'spare turns of the player in the race to the wand': 'zapas tur gracza w wyścigu do różdżki',
     'Easy–Pro': 'Easy–Pro', 'new kinds of maps': 'nowe rodzaje map', 'whole pool': 'cała pula', 'training maps per level': 'mapy treningowe na poziom',
@@ -287,7 +287,7 @@ def more(plt, runs):
     ways = (('learning from the planner', AQUA, 'apprentice-curve/easypro-s*-{}.json', 'apprentice-eval/easypro-s*-alone.json'),
             ('ordinary training (PPO)', BLUE, 'control-curve/easypro-s*-{}.json', 'control/easypro-s*/eval.json'))
     levels = (('ten new kinds of maps', GROUPS['new maps'], (('its planner', LADDER['solver'][2].format('easypro'), ORANGE),
-                                                             ('30M moves of ordinary training from nothing', 'generalization/all-s*/eval.json', GRAY))),
+                                                             ('PPO from nothing, 30M moves', 'generalization/all-s*/eval.json', GRAY))),
               ('Easy–Pro', GROUPS['Easy-Pro'], ()))
     figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.5), sharey=True, gridspec_kw=dict(wspace=0.08))
     drawn = False
@@ -298,7 +298,7 @@ def more(plt, runs):
             data = rates(found(runs / files), group)
             if data:
                 axis.axhline(np.mean(data), color=color, linewidth=1.4, linestyle='--')
-                axis.annotate(say(label), (0, np.mean(data)), xytext=(0, 3 if color == ORANGE else -10), textcoords='offset points', fontsize=8, color=INK)
+                axis.annotate(say(label), (0, np.mean(data)), xytext=(0, 3), textcoords='offset points', fontsize=8, color=INK)
         axis.set_title(say(title))
         axis.set_xticks(range(len(ticks)), [t if t == '0' else say('1M') if t == ticks[-1] else say(t) for t in ticks])
         axis.set_xlabel(say('moves'))
@@ -375,8 +375,9 @@ def maps(plt, runs):
     return figure if any(drawn) else None
 
 
-TRIALS = dict(none='control: PPO alone', weak='weak target', self='imitates itself', behave='search only plays', target='search only teaches',
-              advice='only the difference', loud='… only when it is loud', quiet='… only when it is quiet', loud5='… loud, 5 times as strong', both='search plays and teaches', advice5='only the difference, 5 times as strong', pure='as published')
+TRIALS = dict(none='control: PPO alone', self='imitates itself', behave='search only plays', weak='weak target', target='search only teaches',
+              both='search plays and teaches', pure='as published', advice='only the difference', advice5='… 5 times as strong',
+              loud='… only when it is loud', quiet='… only when it is quiet', loud5='… loud, 5 times as strong')
 
 
 def trials(plt, runs):

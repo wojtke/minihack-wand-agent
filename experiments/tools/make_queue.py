@@ -43,6 +43,11 @@ PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 #
               pure='--gradient 0 --simulations 24 --considered 4 --imitate 1')   # as published: no policy gradient, no limit
 
 
+def saved(moves):
+    """PPO saves at the end of the iteration in which it has made so many moves."""
+    return -(-moves // BATCH) * BATCH
+
+
 class Queue:
     def __init__(self, runs, code, python=PYTHON):
         self.runs, self.code, self.jobs, self.python = Path(runs).resolve(), Path(code).resolve(), [], f'{python} -W ignore'
@@ -168,9 +173,15 @@ class Queue:
         self.compare(run, dict(alone=out / 'latest.npz'), [f'learn-{run}'], folder='apprentice-eval')
         self.compare(run, {label: out / f'round-{n}.npz' for n, label in later}, [f'learn-{run}'], TRAINED, 100, 'apprentice-curve')
         self.train('all', int(run.split('-s')[1]), run, f'--steps {moves * rounds} --save-every {moves}', [run], self.agent(run), 'control')
-        after = lambda n: -(-n * moves // BATCH) * BATCH   # PPO saves at the end of an iteration
-        self.compare(run, {label: self.runs / 'control' / run / f'step-{after(n):09d}.npz' for n, label in later},
+        self.compare(run, {label: self.runs / 'control' / run / f'step-{saved(n * moves):09d}.npz' for n, label in later},
                      [f'control-{run}'], TRAINED, 100, 'control-curve')
+
+    def same_time(self, run, millions=20):
+        """As many moves are not as much work: with the planner 1M moves, and the games for its model, take as long as 20M of ordinary training."""
+        name = f'control{millions}'
+        self.train('all', int(run.split('-s')[1]), run, f'--steps {millions}000000 --save-every 1000000', [run], self.agent(run), name)
+        self.compare(run, {f'{n}m': self.runs / name / run / f'step-{saved(n * 1_000_000):09d}.npz' for n in (2, 5, 10)},
+                     [f'{name}-{run}'], TRAINED, 100, f'{name}-curve')
 
     # --- MuZero ---
 
@@ -270,6 +281,8 @@ def fill(queue, a):
         queue.use(a.planning_code)
         for run in [f'easypro-s{seed}' for seed in SEEDS] + STUCK:
             queue.apprentice(run)
+        for seed in SEEDS:
+            queue.same_time(f'easypro-s{seed}')
 
     def muzero():
         queue.use(a.planning_code)
