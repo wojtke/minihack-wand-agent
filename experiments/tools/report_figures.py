@@ -9,6 +9,7 @@ Evaluation figures count greedy games on the official evaluation seeds; learning
 """
 # // START GENAI — Claude, 24.12.2026
 import argparse
+import glob
 import json
 import sys
 from collections import defaultdict
@@ -18,6 +19,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.compare_evals import GROUPS, rates, read, seed_of
+from tools.make_queue import STUDY
 
 INK, GRAY, GRID, BASE = '#191919', '#666666', '#e7e7e7', '#c2c2c2'
 BLUE, ORANGE, AQUA, YELLOW = '#257de0', '#f47230', '#00b894', '#f2a600'
@@ -36,7 +38,7 @@ POLISH = {
     'trained on Easy–Pro': 'trening na Easy–Pro',
     'trained on all 14 levels': 'trening na 14 poziomach',
     '10k': '10 tys.', '100k': '100 tys.', '1M': '1 mln',
-    'ordinary training (PPO)': 'zwykły trening (PPO)', 'PPO from nothing, 30M moves': 'PPO od zera, 30 mln kroków',
+    'ordinary training (PPO)': 'zwykły trening (PPO)', 'learning from the planner, two rounds': 'uczenie się od planisty, dwa obiegi',
     'ten new kinds of maps': 'dziesięć nowych rodzajów map', '250k': '250 tys.', '500k': '500 tys.', '750k': '750 tys.', 'moves': 'kroki',
     'its planner': 'jego planista',
     'turns looked ahead': 'tury w przód',
@@ -91,11 +93,8 @@ def style():
 
 
 def found(pattern):
-    """The evaluations that match, or {} when there are none yet."""
-    try:
-        return read(str(pattern))
-    except SystemExit:
-        return {}
+    """The evaluations that match, or {} when there are none yet. Two files of one training seed are an error, not a gap in the figure."""
+    return read(str(pattern)) if glob.glob(str(pattern)) else {}
 
 
 def percent(axis, which='y'):
@@ -116,7 +115,7 @@ def learning(plt, runs):
     """Win share in training games, one line per training: a mean would hide that some of them get stuck."""
     curves = defaultdict(dict)   # kind -> training seed -> {group: values per million moves}
     for kind, _, _ in KINDS:
-        for folder in sorted((runs / 'generalization').glob(f'{kind}-s*')):
+        for folder in sorted((runs / 'generalization').glob(f'{kind}-s?')):
             curves[kind][seed_of(folder)] = shares(folder / 'episodes.jsonl')
     if not any(curves.values()):
         return None
@@ -157,12 +156,12 @@ def shares(path, block=1_000_000):
 
 
 # The players, each with one thing more than the one before (make_queue.py: Queue.ladder): label, colour, its evaluations.
-LADDER = dict(alone=('agent alone', BLUE, 'generalization/{}-s*/eval.json'),
-              none=('… without going round in circles', BLUE, 'ladder/{}-s*-none.json'),
-              rule=('… a simple rule: to the wand, then to the stairs', AQUA, 'ladder/{}-s*-rule.json'),
-              rules=('… rules with the learned model', YELLOW, 'ladder/{}-s*-rules.json'),
-              fight=('… the fight solved exactly in the model', ORANGE, 'ladder/{}-s*-fight.json'),
-              solver=('… whole walks compared as well', ORANGE, 'planning/{}-s*-solver.json'))
+LADDER = dict(alone=('agent alone', BLUE, 'generalization/{}-s?/eval.json'),
+              none=('… without going round in circles', BLUE, 'ladder/{}-s?-none.json'),
+              rule=('… a simple rule: to the wand, then to the stairs', AQUA, 'ladder/{}-s?-rule.json'),
+              rules=('… rules with the learned model', YELLOW, 'ladder/{}-s?-rules.json'),
+              fight=('… the fight solved exactly in the model', ORANGE, 'ladder/{}-s?-fight.json'),
+              solver=('… whole walks compared as well', ORANGE, 'planning/{}-s?-solver.json'))
 
 
 def named(name):
@@ -171,7 +170,7 @@ def named(name):
 
 
 AGENTS = (('easypro', 'trained on Easy–Pro'), ('all', 'trained on all 14 levels'))
-SEVEN = ['Pro', 'Arena', 'Ring', 'River', 'Peek4', 'Peek6', 'Horde2']   # STUDY of make_queue.py
+SEVEN = STUDY.split()
 
 
 def dots(axis, points, color, label=None, marker='o'):
@@ -281,28 +280,34 @@ def endings(plt, runs):
 
 
 def more(plt, runs):
-    """Can the agent take over what its planner does? The agent alone after more and more moves: learning from the planner and ordinary
-    training, both from the same agent, which knows only Easy-Pro."""
-    ticks, start = ('0', '250k', '500k', '750k', '1000k'), 'generalization/easypro-s*/eval.json'
-    ways = (('learning from the planner', AQUA, 'apprentice-curve/easypro-s*-{}.json', 'apprentice-eval/easypro-s*-alone.json'),
-            ('ordinary training (PPO)', BLUE, 'control-curve/easypro-s*-{}.json', 'control/easypro-s*/eval.json'))
-    levels = (('ten new kinds of maps', GROUPS['new maps'], (('its planner', LADDER['solver'][2].format('easypro'), ORANGE),
-                                                             ('PPO from nothing, 30M moves', 'generalization/all-s*/eval.json', GRAY))),
-              ('Easy–Pro', GROUPS['Easy-Pro'], ()))
-    figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.5), sharey=True, gridspec_kw=dict(wspace=0.08))
-    drawn = False
-    for axis, (title, group, marks) in zip(axes, levels):
-        for label, color, some, last in ways:
-            drawn |= study(axis, ticks, lambda x: runs / (start if x == '0' else last if x == ticks[-1] else some.format(x)), group, color, label)
-        for label, files, color in marks:
-            data = rates(found(runs / files), group)
-            if data:
-                axis.axhline(np.mean(data), color=color, linewidth=1.4, linestyle='--')
-                axis.annotate(say(label), (0, np.mean(data)), xytext=(0, 3), textcoords='offset points', fontsize=8, color=INK)
+    """Can the agent take over what its planner does? The agent alone after more and more moves (log scale): two rounds of lessons from the
+    planner against ordinary training, all from the same agent, which knows only Easy-Pro. PPO is two trainings: 1M moves, and 20M or more."""
+    start, quarters = 'generalization/easypro-s?/eval.json', ((0.25, '250k'), (0.5, '500k'), (0.75, '750k'))
+    ways = (('learning from the planner, two rounds', AQUA,
+             {0: start, **{x: f'apprentice-curve/easypro-s?-keep-{n}.json' for x, n in quarters}, 1: 'apprentice-eval/easypro-s?-keep-alone.json',
+              **{1 + x: f'apprentice-curve/easypro-s?-second-{n}.json' for x, n in quarters}, 2: 'apprentice-eval/easypro-s?-second-alone.json'}),
+            ('ordinary training (PPO)', BLUE, {0: start, **{x: f'control-curve/easypro-s?-{n}.json' for x, n in quarters}, 1: 'control/easypro-s?/eval.json'}),
+            (None, BLUE, {**{x: f'control20-curve/easypro-s?-{x}m.json' for x in (2, 5, 10)}, 20: 'control20/easypro-s?/eval.json',
+                          40: 'control40/easypro-s?/eval.json'}))
+    figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.6), sharey=True, gridspec_kw=dict(wspace=0.08))
+    drawn, place = False, lambda x: np.log2(x) if x else -3.2   # 0 has no place on a log scale: it stands a little to the left
+    for axis, (title, group) in zip(axes, (('ten new kinds of maps', GROUPS['new maps']), ('Easy–Pro', GROUPS['Easy-Pro']))):
+        for label, color, files in ways:
+            data = {x: found(runs / name) for x, name in files.items()}
+            data = {x: d for x, d in data.items() if d}
+            seeds = sorted(set.intersection(*map(set, data.values()))) if len(data) > 1 else []
+            if seeds:
+                line(axis, [place(x) for x in data], [[rates({s: d[s]}, group)[0] for d in data.values()] for s in seeds], color, label and say(label))
+                drawn = True
         axis.set_title(say(title))
-        axis.set_xticks(range(len(ticks)), [t if t == '0' else say('1M') if t == ticks[-1] else say(t) for t in ticks])
-        axis.set_xlabel(say('moves'))
+        ticks = (0, 0.25, 0.5, 1, 2, 5, 10, 20, 40)
+        axis.set_xticks([place(x) for x in ticks], [f'{x:g}'.replace('.', ',' if LANGUAGE == 'pl' else '.') for x in ticks])
+        axis.set_xlabel(say('million moves'))
         percent(axis, 'y')
+    planner = rates(found(runs / LADDER['solver'][2].format('easypro')), GROUPS['new maps'])
+    if planner:
+        axes[0].axhline(np.mean(planner), color=ORANGE, linewidth=1.4, linestyle='--')
+        axes[0].annotate(say('its planner'), (place(0), np.mean(planner)), xytext=(0, 3), textcoords='offset points', fontsize=8, color=INK)
     axes[0].set_ylabel(say('games won'))
     axes[1].legend(loc='lower right')
     return figure if drawn else None
@@ -321,9 +326,9 @@ def lessons(plt, runs):
     """How much must the model know, and what is it worth to look further ahead?"""
     figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.5), sharey=True, gridspec_kw=dict(wspace=0.08))
     moves, turns = ('0k', '10k', '100k', '1000k'), (1, 2, 4, 8, 16, 32, 100)
-    drawn = [study(axes[0], moves, lambda x: runs / 'study-lessons' / f'easypro-s*-{name}-{x}.json', SEVEN, LADDER[name][1], named(name))
+    drawn = [study(axes[0], moves, lambda x: runs / 'study-lessons' / f'easypro-s?-{name}-{x}.json', SEVEN, LADDER[name][1], named(name))
              for name in ('rules', 'solver')]
-    deep = lambda x: runs / 'study-lessons' / 'easypro-s*-solver-1000k.json' if x == 100 else runs / 'study-depth' / f'easypro-s*-depth{x}.json'
+    deep = lambda x: runs / 'study-lessons' / 'easypro-s?-solver-1000k.json' if x == 100 else runs / 'study-depth' / f'easypro-s?-depth{x}.json'
     drawn.append(study(axes[1], turns, deep, SEVEN, ORANGE, named('solver')))
     if not any(drawn):
         return None
@@ -345,7 +350,7 @@ def race(plt, runs):
     figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.4), sharey=True, gridspec_kw=dict(wspace=0.08))
     for axis, (kind, title) in zip(axes, AGENTS):
         for name in ('none', 'rules', 'solver'):
-            data = found(runs / 'study-race' / f'{kind}-s*-{name}.json')
+            data = found(runs / 'study-race' / f'{kind}-s?-{name}.json')
             if data:
                 line(axis, list(starts), [[rates({s: r}, [f'Arena:race={x}'])[0] for x in starts] for s, r in data.items()], LADDER[name][1],
                      say(named(name)))
@@ -363,7 +368,7 @@ def race(plt, runs):
 def maps(plt, runs):
     """How many different maps does an agent need?"""
     counts = ('10', '100', '1000', 'all')
-    files = lambda x: runs / 'generalization' / (f'maps{x}-s*' if x != 'all' else 'all-s*') / 'eval.json'
+    files = lambda x: runs / 'generalization' / (f'maps{x}-s?' if x != 'all' else 'all-s?') / 'eval.json'
     figure, axis = plt.subplots(figsize=(4.4, 2.6))
     drawn = [study(axis, counts, files, GROUPS[group], color, label) for group, label, color in
              (('Easy-Pro', 'Easy–Pro', BLUE), ('new maps', 'new kinds of maps', ORANGE))]
@@ -382,7 +387,7 @@ TRIALS = dict(none='control: PPO alone', self='imitates itself', behave='search 
 
 def trials(plt, runs):
     """MuZero, one change at a time: what is left of 1M moves of PPO when the search plays or teaches?"""
-    wins = lambda name: rates(found(runs / 'pilots-eval' / f'{name}-s*-0.json'), GROUPS['Easy-Pro'] + GROUPS['new maps'])
+    wins = lambda name: rates(found(runs / 'pilots-eval' / f'{name}-s?-0.json'), GROUPS['Easy-Pro'] + GROUPS['new maps'])
     data = {name: wins(name) for name in TRIALS if wins(name)}
     if 'none' not in data:
         return None
@@ -471,7 +476,7 @@ def rules(plt, runs):
 
 def forecast(plt, runs, kind='easypro'):
     """Who knows better how the game will go on: the agent's critic or the imagined games (tools/check_imagination.py)?"""
-    files = sorted((runs / 'truth').glob(f'{kind}-s*.json'))
+    files = sorted((runs / 'truth').glob(f'{kind}-s?.json'))
     if not files:
         return None
     error = defaultdict(list)   # level -> per training seed: error of the imagination, of the critic
@@ -537,7 +542,7 @@ def worth(plt, runs, level='ArenaPillars', seed=400_000_003):
     from wand_agent import screen_model as sm
     from wand_agent.maps import FLOOR, WATER, map_for
     from wand_agent.solver import Duel, Physics
-    files = sorted((runs / 'models').glob('all-s*.npz')) or sorted((runs / 'dev').glob('model-all-*.npz'))[-1:]   # the newest trial
+    files = sorted((runs / 'models').glob('all-s?.npz')) or sorted((runs / 'dev').glob('model-all-*.npz'))[-1:]   # the newest trial
     if not files:
         return None
     spec = map_for(level, seed)

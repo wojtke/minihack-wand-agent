@@ -39,6 +39,12 @@ class CompareTests(unittest.TestCase):
         same = compare.difference(none, none, ['Arena', 'Ring'], np.random.default_rng(0))
         self.assertEqual(same, [0, 0, 0])
 
+    def test_a_game_played_alike_by_three_agents_counts_once(self):
+        rng = np.random.default_rng(1)
+        a, b = ({'Arena': {g: bool(w) for g, w in enumerate(rng.random(200) < share)}} for share in (0.4, 0.6))
+        width = lambda seeds: np.diff(compare.difference({s: a for s in seeds}, {s: b for s in seeds}, ['Arena'], np.random.default_rng(0))[1:])[0]
+        self.assertAlmostEqual(width([1]), width([1, 2, 3]))
+
     def test_files_without_a_common_seed_or_level(self):
         a, b = {1: dict(Arena={0: True})}, {2: dict(Arena={0: True})}
         self.assertIsNone(compare.difference(a, b, ['Arena'], np.random.default_rng(0)))

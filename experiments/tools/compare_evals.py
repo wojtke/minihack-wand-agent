@@ -5,7 +5,8 @@
 Every argument is name=files (wildcards allowed; one file per training seed). A cell is the mean win rate in
 percent over the seeds and, in brackets, the lowest and the highest seed. "difference" compares each variant
 with the first one: the mean over seeds present in both, for the levels both have, with a 95% interval from
-resampling whole games (paired by level and game seed), so it covers the luck of the games, not of the training.
+resampling whole games (paired by level and game seed; a game counts once, however many trainings have played it),
+so it covers the luck of the games, not of the training.
 --json writes the numbers for figures.
 """
 # // START GENAI — Claude, 24.12.2026
@@ -51,18 +52,19 @@ def rates(runs, levels):
 
 
 def difference(first, other, levels, rng, draws=2000):
-    """(mean difference in percentage points, low, high) of other - first over the same games."""
-    pairs = []   # one array of paired differences per (training seed, level)
-    for seed in sorted(set(first) & set(other)):
-        for level in levels:
-            a, b = first[seed].get(level), other[seed].get(level)
-            if a and b:
-                common = sorted(set(a) & set(b))
-                pairs.append(np.array([float(b[g]) - float(a[g]) for g in common]))
-    if not pairs:
+    """(mean difference in percentage points, low, high) of other - first over the same games. The agents of all training seeds play the
+    same games, and planners play them almost alike, so what is drawn again is a game together with all its players."""
+    seeds, blocks = sorted(set(first) & set(other)), []   # blocks: for every level the difference in each game, averaged over the training seeds
+    for level in levels:
+        rows = [{g: float(other[s][level][g]) - float(won) for g, won in first[s][level].items() if g in other[s][level]}
+                for s in seeds if first[s].get(level) and other[s].get(level)]
+        games = sorted(set.intersection(*map(set, rows))) if rows else []
+        if games:
+            blocks.append(np.array([np.mean([row[g] for row in rows]) for g in games]))
+    if not blocks:
         return None
-    resampled = np.mean([rng.choice(p, (draws, len(p))).mean(1) for p in pairs], 0)
-    return [100 * float(x) for x in (np.mean([p.mean() for p in pairs]), *np.percentile(resampled, (2.5, 97.5)))]
+    resampled = np.mean([rng.choice(x, (draws, len(x))).mean(1) for x in blocks], 0)
+    return [100 * float(x) for x in (np.mean([x.mean() for x in blocks]), *np.percentile(resampled, (2.5, 97.5)))]
 
 
 def main():
