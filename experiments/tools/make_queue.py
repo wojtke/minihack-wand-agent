@@ -42,7 +42,9 @@ PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 #
               quiet='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 1 --advice-to 0.2 --act network',     # … on the way to the stairs it is not
               loud5='--gradient 1 --simulations 16 --limit 1 --imitate 0 --advice 5 --advice-from 0.2 --act network',
               both='--gradient 1 --simulations 16 --limit 1 --imitate 1',      # the search plays and teaches
-              pure='--gradient 0 --simulations 24 --considered 4 --imitate 1')   # as published: no policy gradient, no limit
+              pure='--gradient 0 --simulations 24 --considered 4 --imitate 1',   # as published: no policy gradient, no limit
+              # the same with the settings that learn Easy from nothing: it learns from its last 10 batches of games, not only from the newest one
+              replay='--gradient 0 --simulations 24 --considered 8 --imitate 1 --replay 10 --columns 14 --learning-rate 0.0005 --shared 1')
 
 
 def saved(moves):
@@ -94,13 +96,13 @@ class Queue:
         """An agent that looks ahead, as evaluate.py wants it."""
         return ','.join([f'plan:agent={agent}', f'model={source}', *(f'{k}={v}' for k, v in settings.items())])
 
-    def model(self, run, steps=1_000_000, name=None, agent=None, levels='', after=None):
+    def model(self, run, steps=1_000_000, name=None, agent=None, levels='', after=None, seed=0):
         """A screen model learned from so many moves of a finished agent, on the levels it was trained on if none are given."""
         name = name or run
         out = self.model_file(name)
         self.add(f'model-{name}', [
             f'{self.python} -m wand_agent.screen_model --agent {agent or self.agent(run)} --steps {steps} '
-            + (f'--levels {levels} ' if levels else '') + f'--updates 20000 --workers 1 --out {out}'],
+            + (f'--levels {levels} ' if levels else '') + (f'--seed {seed} ' if seed else '') + f'--updates 20000 --workers 1 --out {out}'],
             [out, out.with_suffix('.json')], after=after or [run])
 
     def compare(self, name, players, after, levels=LEVELS, games=200, folder='planning', first=None, **settings):
@@ -123,6 +125,13 @@ class Queue:
         self.add(f'untrained-s{seed}', [f'{self.python} tools/untrained_agent.py --like {self.agent(run)} --seed {seed} --out {out}'],
                  [out.parent, out], after=[run])
         self.compare(run, dict(untrained=self.player(out, self.model_file(run), **SOLVER)), [f'model-{run}', f'untrained-s{seed}'], folder='controls')
+
+    def blank(self, run, seed):
+        """How much of the planner's strength did we write by hand? The same player with a model that has learned nothing (other random weights
+        for every seed; the study of lessons has only one such model)."""
+        self.model(run, 0, f'blank-s{seed}', seed=seed)
+        self.compare(f'{run}-blank', {label: self.player(self.agent(run), self.model_file(f'blank-s{seed}'), **player)
+                                      for label, player in (('solver', SOLVER), ('rules', RULES))}, [f'model-blank-s{seed}'], folder='controls')
 
     def rollouts(self, run, games=100):
         """The planner that imagines whole games: with the simple rules in them, and with nothing but the agent's own network."""
@@ -241,10 +250,11 @@ class Queue:
         self.search('start-s1', out, 'pilot-start', (0, 4, 16, 64, '16free', '64free'))
 
     def pilot(self, name, seed, steps=1_000_000):
+        settings, name = PILOTS[name], name + (f'-{steps // 1_000_000}m' if steps > 1_000_000 else '')
         out = self.runs / 'pilots' / f'{name}-s{seed}'
         self.add(f'pilot-{name}-s{seed}', [
             f'{self.python} -m wand_agent.muzero --init-from {self.runs}/pilots/start/latest.npz --steps {steps} --seed {seed} '
-            f'--map-pool {self.runs}/map-pool --env-workers 0 {PILOT} {PILOTS[name]} --out {out}'], [out], after=['pilot-start'])
+            f'--map-pool {self.runs}/map-pool --env-workers 0 {PILOT} {settings} --out {out}'], [out], after=['pilot-start'])
         self.search(f'{name}-s{seed}', out, f'pilot-{name}-s{seed}', (0, 16))
 
     def from_nothing(self, task, name, seed):
@@ -290,6 +300,8 @@ def fill(queue, a):
         for seed in (1, 2):
             for name in PILOTS:
                 queue.pilot(name, seed)
+            for name in ('replay', 'none'):      # is it only slow? MuZero as published and PPO, five times as long
+                queue.pilot(name, seed, 5_000_000)
         for task in ('memory', 'easy'):
             for name in ('none', 'pure'):
                 for seed in (1, 2):
@@ -310,6 +322,7 @@ def fill(queue, a):
             queue.ladder(run)
         for seed in SEEDS:
             queue.controls(f'easypro-s{seed}', seed)
+            queue.blank(f'easypro-s{seed}', seed)
 
     def studies():
         queue.use(a.planning_code)
