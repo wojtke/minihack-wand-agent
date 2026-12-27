@@ -90,17 +90,29 @@ python tools/check_imagination.py --model plan:agent=runs/x/latest.npz,model=run
 
 `watch_planning.py` writes a page that replays games of the planner: every plan with the scores of its imagined games, acted out on the map. `check_imagination.py` lets the agent play alone and compares what the planner imagines for it with what then really happens. [check_physics.py](experiments/tools/check_physics.py) compares the rules that the model has learned (reach of the ray, speed of the minotaur) with real games and with the source of NetHack. [show_decision.py](experiments/tools/show_decision.py) draws one decision for the report.
 
-`model=none` is the agent alone, `model=rule` a rule without imagination (walk to a wand in view; after a kill to the stairs), `model=real` copies of the real game with new dice: they know the hidden map, so they are a ceiling and not a fair player. Other settings follow the same way, e.g. `copies=8,horizon=60`.
+`model=none` is the agent alone, except that it does not walk in circles, `model=rule` a rule without imagination (walk to a wand in view; after a kill to the stairs), `model=real` copies of the real game with new dice: they know the hidden map, so they are a ceiling and not a fair player. Other settings follow the same way, e.g. `copies=8,horizon=60`.
 
-**MuZero** ([muzero.py](experiments/wand_agent/muzero.py)) learns its model as numbers inside the network instead of a screen, searches in it before every move (Gumbel MuZero, 16 simulations) and learns from the search. [judge_moves.py](experiments/tools/judge_moves.py) compares both models with copies of the real game: which of them knows what one key press leads to?
+**MuZero** ([muzero.py](experiments/wand_agent/muzero.py)) learns its model as numbers inside the network instead of a screen, searches in it before every move (Gumbel MuZero, 16 simulations) and learns from the search. [judge_moves.py](experiments/tools/judge_moves.py) compares both models with copies of the real game: which of them knows what one key press leads to? With `--gradient 1` PPO's policy gradient stays next to what the search teaches (`--imitate`: its policy, `--advice`: only what it would change), so that one part can be changed at a time; `--gradient 1 --simulations 0 --imitate 0` is PPO alone. Without `--gradient` and `--limit` it is MuZero as published.
 
-**Learning from the planner** ([apprentice.py](experiments/wand_agent/apprentice.py)): the same idea as in MuZero, with the screen model. The planner plays training games or watches the agent, the network learns what the planner would do, and the result plays without any planning.
+**Learning from the planner** ([apprentice.py](experiments/wand_agent/apprentice.py)): the same idea as in MuZero, with the screen model. The planner plays training games or watches the agent, the network learns what the planner would do, and the result plays without any planning. The planner teaches only the levels where it wins clearly more games than the network. With `--keep` the best of the given agents teaches the others; without it the network has to stay there as it is. A second round starts with a new screen model, learned from the student's own games.
 
 ```sh
 python -m wand_agent.muzero --init-from runs/x/latest.npz --steps 10000000 --out runs/muzero/x
 python -m wand_agent.evaluate --model search:model=runs/muzero/x/latest.npz,simulations=64 --out runs/muzero-64.json
-python -m wand_agent.apprentice --agent runs/x/latest.npz --model runs/models/x.npz --out runs/apprentice/x
+python -m wand_agent.apprentice --agent runs/x/latest.npz --model runs/models/x.npz --keep runs/x/latest.npz --out runs/apprentice/x
 ```
+
+**All runs of the report.** [make_queue.py](experiments/tools/make_queue.py) writes the list of all trainings and evaluations, about 280 jobs, and `polite_queue.py` works through it. Each job runs a frozen copy of the code (`git archive <commit> experiments | tar -x -C runs/code-<commit>`), so that later changes cannot touch runs in progress.
+
+```sh
+python tools/make_queue.py --code runs/code-<commit>/experiments --planning-code runs/code-<commit>/experiments
+caffeinate -s python tools/polite_queue.py runs/queue.json
+python tools/report_figures.py --lang pl --out runs/figures          # every figure whose results exist
+python tools/report_tables.py trainings                              # also: sides, trials, advice
+python tools/compare_evals.py "PPO=runs/control20/easypro-s?/eval.json" "lessons=runs/apprentice-eval/easypro-s?-second-alone.json"
+```
+
+`compare_evals.py` gives every difference with a 95% interval from drawing whole games again. [swap_part.py](experiments/tools/swap_part.py) puts one part of a screen model into another one, [untrained_agent.py](experiments/tools/untrained_agent.py) makes the agent with random weights, and [uncounted_wins.py](experiments/tools/uncounted_wins.py) finds the wins that MiniHack does not count: on Easy it reads only the last message of a turn, and "The death ray bounces!" can hide the kill.
 
 **A test set.** `evaluate` plays any MiniHack des-file, any environment by its name, and any list of seeds. `safe=1` lets the planner go on as the agent on a map that it cannot handle and counts such cases (`planner.failed` in the output). A seed means the same as in `MiniHack(seeds=[...])`, that is `env.seed(s, s, reseed=False)`; `env.reset(seed=s)` alone does not seed the game in this version of NLE.
 
