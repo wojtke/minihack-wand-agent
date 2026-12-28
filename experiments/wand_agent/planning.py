@@ -761,7 +761,7 @@ class PlanningAgent:
         if len(xs):
             pick = p.rng.choice(len(xs), min(self.squares, len(xs)), replace=False)
             targets += [(int(xs[i]), int(ys[i])) for i in pick]
-        if p.walking():
+        if p.walking() and p.goal is not None:   # None: the rules walk by a map of steps (by_rules)
             targets.append(p.goal)   # what we are doing now
         out = [Plan(AGENT)] + [Plan(RULES)] * (isinstance(self.source, ScreenModel) and self.rules)
         out += [Plan(WALK, t, steps_to(terrain, t, p.shut), shut=p.shut) for t in dict.fromkeys(targets) if t not in monsters]

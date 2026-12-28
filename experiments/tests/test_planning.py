@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -810,6 +811,25 @@ class PlanTests(unittest.TestCase):
             self.assertIn('zf', keys[:20])        # shoots at what is in line
         env.close()
         self.assertEqual(agent.totals['imagined'], 0)
+
+    def test_a_walk_without_a_goal_square_can_be_reconsidered(self):
+        """Without a wand the rules walk by a map of steps, not to a square; a monster in view makes the planner think again on the way."""
+        model = ScreenModel(['']).eval()
+        model.ray, model.bounce = InLine(), Unhurt()
+        agent, level = PlanningAgent(policy(), model, copies=2, horizon=3), hall(asleep=True)
+        des = '\n'.join(line for line in level.to_des().splitlines() if 'death' not in line)
+        with patch.object(MapSpec, 'to_des', lambda self: des):
+            env = AgentEnv(level, text=True)
+        obs, goals = env.reset(0), []
+        agent.bind(env)
+        for _ in range(12):
+            obs, _, done, _ = env.step(agent.act(obs))
+            goals.append((agent.player.walking(), agent.player.goal))
+            if done:
+                break
+        env.close()
+        self.assertIn((True, None), goals)
+        self.assertEqual(agent.totals.get('failed', 0), 0)
 
     def test_the_rules_never_zap_at_nothing(self):
         """The agent alone may do it until the wand is empty or the ray comes back: so ended every tenth game with two minotaurs."""
