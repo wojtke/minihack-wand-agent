@@ -99,11 +99,16 @@ class Fixed(Theirs):
     def __init__(self, observation_keys, max_episode_steps=250):   # it chooses the inputs itself
         super().__init__(actions=ACTIONS, observation_keys=observation_keys)
 
+class Closed(Theirs):
+    def __init__(self):   # it chooses everything itself
+        super().__init__(actions=ACTIONS, observation_keys=('glyphs', 'chars', 'colors', 'blstats', 'message', 'inv_strs', 'inv_letters'),
+                         max_episode_steps=250)
+
 class Few(Theirs):
     def __init__(self, **kwargs):
         super().__init__(**{**kwargs, 'actions': tuple(CompassDirection)})
 
-for name in ('Theirs', 'Fixed', 'Few'):
+for name in ('Theirs', 'Fixed', 'Closed', 'Few'):
     register(id=f'Test-{name}-v0', entry_point=lambda name=name, **kwargs: globals()[name](**kwargs))
 """
 
@@ -116,13 +121,13 @@ class ForeignEnvironmentTests(unittest.TestCase):
             Path(folder, 'theirs.py').write_text(THEIRS)
             environment = dict(os.environ, MINIHACK_EXTRA=f'{folder}/theirs.py')
             command = [sys.executable, '-W', 'ignore', '-m', 'wand_agent.evaluate', '--model', 'random', '--games', '3', '--workers', '2']
-            subprocess.run([*command, '--levels', 'Test-Theirs-v0', 'Test-Fixed-v0', '--out', f'{folder}/out.json'], cwd=ROOT, check=True,
+            subprocess.run([*command, '--levels', 'Test-Theirs-v0', 'Test-Fixed-v0', 'Test-Closed-v0', '--out', f'{folder}/out.json'], cwd=ROOT, check=True,
                            capture_output=True, env=environment)
             levels = json.loads(Path(folder, 'out.json').read_text())['levels']
             few = subprocess.run([*command, '--levels', 'Test-Few-v0', '--out', f'{folder}/few.json'], cwd=ROOT, capture_output=True, text=True,
                                  env=environment)
-        games = [[(e['seed'], e['steps'], e['success']) for e in levels[f'Test-{name}-v0']['episodes']] for name in ('Theirs', 'Fixed')]
-        self.assertEqual(*games)   # the same 11 inputs, the same games
+        games = [[(e['seed'], e['steps'], e['success']) for e in levels[f'Test-{name}-v0']['episodes']] for name in ('Theirs', 'Fixed', 'Closed')]
+        self.assertEqual(games, [games[0]] * 3)   # the same 11 inputs, the same games
         self.assertGreater(levels['Test-Theirs-v0']['wins'], 0)   # the stairs are four steps away
         self.assertRegex(few.stderr, r"Test-Few-v0 does not have \[',', 'z', 'f'\]")
 

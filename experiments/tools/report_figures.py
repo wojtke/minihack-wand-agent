@@ -44,14 +44,14 @@ POLISH = {
     'turns looked ahead': 'tury w przód',
     'all 14 levels': 'wszystkie 14 poziomów', 'only Easy–Pro': 'tylko Easy–Pro', 'without River': 'bez River', 'without Peek': 'bez Peek',
     'the ten new kinds of maps': 'dziesięć nowych rodzajów map', 'seed': 'ziarno', 'million moves': 'mln kroków', 'games won': 'wygrane gry',
-    'games won in training': 'wygrane gry w treningu', 'agent alone': 'sam agent', 'planning': 'planowanie', 'rule': 'reguła',
+    'games won in training': 'wygrane gry w treningu', 'agent alone': 'sam agent', 'agent alone, no circles': 'agent bez pętli', 'planning': 'planowanie', 'rule': 'reguła',
     'rule: walk to the wand, then to the stairs': 'reguła: idź do różdżki, potem do schodów',
     'planning in the learned model': 'planowanie w wyuczonym modelu', 'planning in copies of the real game': 'planowanie w kopiach prawdziwej gry',
     'after 30M moves': 'po 30 mln kroków', '30M more moves of the same training': 'kolejne 30 mln kroków treningu',
     'learning from the planner': 'uczenie się od planisty', 'MuZero, 10M moves': 'MuZero, 10 mln kroków',
     'without looking ahead': 'bez patrzenia w przód', 'with planning (MuZero: with its search)': 'z planowaniem (MuZero: z przeszukiwaniem)',
     'imagined games per plan': 'wyobrażone gry na plan', 'steps looked ahead': 'kroki w przód',
-    'games won, mean of 7 levels': 'wygrane gry, średnia z 7 poziomów', 'games won, mean of 14 levels': 'wygrane gry, średnia z 14 poziomów',
+    'games won, mean of 6 new maps': 'wygrane gry, średnia z 6 nowych map', 'games won, mean of 14 levels': 'wygrane gry, średnia z 14 poziomów',
     'control: PPO alone': 'kontrola: samo PPO', 'weak target': 'słaby cel', 'imitates itself': 'naśladuje siebie', 'search only plays': 'tylko gra',
     'search only teaches': 'tylko cel', 'only the difference': 'tylko różnica', 'search plays and teaches': 'gra i cel',
     '… only when it is loud': '… tylko głośne rady', '… only when it is quiet': '… tylko ciche rady', '… loud, 5 times as strong': '… głośne, 5 razy silniej',
@@ -61,12 +61,12 @@ POLISH = {
     'Easy–Pro': 'Easy–Pro', 'new kinds of maps': 'nowe rodzaje map', 'whole pool': 'cała pula', 'training maps per level': 'mapy treningowe na poziom',
     'games won on maps never seen': 'wygrane gry na nowych mapach', "the agent's own network": 'sama sieć agenta',
     'copies of the real game': 'kopie prawdziwej gry', 'learned screen model': 'wyuczony model ekranu', '1 step': '1 krok',
-    'rollout': 'gra do końca', 'search with': 'przeszukiwanie,', 'simulations': 'symulacji',
+    'rollout': 'dalsza gra w modelu', 'search with': 'przeszukiwanie,', 'simulations': 'symulacji',
     'correlation with the true worth of the 11 inputs': 'korelacja z prawdziwą wartością 11 wejść',
     'won: minotaur killed': 'wygrana: minotaur zabity', 'won without a kill': 'wygrana bez zabicia',
     'killed by the minotaur': 'zabity przez minotaura', 'killed by the own ray': 'zabity własnym promieniem', 'out of moves': 'limit kroków',
     'rule in the source of the game': 'reguła w kodzie gry', 'real games': 'prawdziwe gry', 'learned model': 'wyuczony model',
-    'squares to the minotaur': 'pola do minotaura', 'a zap in its direction kills it': 'zap w jego stronę go zabija',
+    'squares to the minotaur': 'pola do minotaura', 'a zap in its direction kills it': 'strzał w jego stronę go zabija',
     'squares per turn': 'pola na turę', 'moves of the awake minotaur': 'ruch obudzonego minotaura',
     'critic of the agent': 'krytyk agenta', 'imagined games in the learned model': 'wyobrażone gry w wyuczonym modelu',
     'error of the forecast with a minotaur near (rewards still to come)': 'błąd prognozy, gdy minotaur jest blisko (suma przyszłych nagród)',
@@ -130,6 +130,7 @@ def learning(plt, runs):
         axis.set_title(say(label))
         axis.set_xlabel(say('million moves'))
         axis.set_xlim(0, 30)
+        axis.set_xticks((0, 10, 20))   # 30 would touch the 0 of the next one
         percent(axis)
     axes[0][0].set_ylabel(say('games won in training'))
     return figure
@@ -166,11 +167,11 @@ LADDER = dict(alone=('agent alone', BLUE, 'generalization/{}-s?/eval.json'),
 
 def named(name):
     """What a player of the ladder is called in the other figures, where not everything below it is shown."""
-    return dict(none='agent alone', solver='exact play in the learned model').get(name) or LADDER[name][0].removeprefix('… ')
+    return dict(none='agent alone, no circles', solver='exact play in the learned model').get(name) or LADDER[name][0].removeprefix('… ')
 
 
 AGENTS = (('easypro', 'trained on Easy–Pro'), ('all', 'trained on all 14 levels'))
-SEVEN = STUDY.split()
+SIX = [level for level in STUDY.split() if level != 'Pro']   # new kinds of maps
 
 
 def dots(axis, points, color, label=None, marker='o'):
@@ -281,11 +282,13 @@ def endings(plt, runs):
 
 def more(plt, runs):
     """Can the agent take over what its planner does? The agent alone after more and more moves (log scale): two rounds of lessons from the
-    planner against ordinary training, all from the same agent, which knows only Easy-Pro. PPO is two trainings: 1M moves, and 20M or more."""
+    planner against ordinary training, all from the same agent, which knows only Easy-Pro. PPO is two trainings: 1M moves, and 20M or more.
+    Before each round of lessons the planner's model learns from 1M moves of its own; they count, and the network stays the same meanwhile."""
     start, quarters = 'generalization/easypro-s?/eval.json', ((0.25, '250k'), (0.5, '500k'), (0.75, '750k'))
     ways = (('learning from the planner, two rounds', AQUA,
-             {0: start, **{x: f'apprentice-curve/easypro-s?-keep-{n}.json' for x, n in quarters}, 1: 'apprentice-eval/easypro-s?-keep-alone.json',
-              **{1 + x: f'apprentice-curve/easypro-s?-second-{n}.json' for x, n in quarters}, 2: 'apprentice-eval/easypro-s?-second-alone.json'}),
+             {0: start, 1: start, **{1 + x: f'apprentice-curve/easypro-s?-keep-{n}.json' for x, n in quarters},
+              **dict.fromkeys((2, 3), 'apprentice-eval/easypro-s?-keep-alone.json'),
+              **{3 + x: f'apprentice-curve/easypro-s?-second-{n}.json' for x, n in quarters}, 4: 'apprentice-eval/easypro-s?-second-alone.json'}),
             ('ordinary training (PPO)', BLUE, {0: start, **{x: f'control-curve/easypro-s?-{n}.json' for x, n in quarters}, 1: 'control/easypro-s?/eval.json'}),
             (None, BLUE, {**{x: f'control20-curve/easypro-s?-{x}m.json' for x in (2, 5, 10)}, 20: 'control20/easypro-s?/eval.json',
                           40: 'control40/easypro-s?/eval.json'}))
@@ -326,20 +329,20 @@ def lessons(plt, runs):
     """How much must the model know, and what is it worth to look further ahead?"""
     figure, axes = plt.subplots(1, 2, figsize=(6.6, 2.5), sharey=True, gridspec_kw=dict(wspace=0.08))
     moves, turns = ('0k', '10k', '100k', '1000k'), (1, 2, 4, 8, 16, 32, 100)
-    drawn = [study(axes[0], moves, lambda x: runs / 'study-lessons' / f'easypro-s?-{name}-{x}.json', SEVEN, LADDER[name][1], named(name))
+    drawn = [study(axes[0], moves, lambda x: runs / 'study-lessons' / f'easypro-s?-{name}-{x}.json', SIX, LADDER[name][1], named(name))
              for name in ('rules', 'solver')]
     deep = lambda x: runs / 'study-lessons' / 'easypro-s?-solver-1000k.json' if x == 100 else runs / 'study-depth' / f'easypro-s?-depth{x}.json'
-    drawn.append(study(axes[1], turns, deep, SEVEN, ORANGE, named('solver')))
+    drawn.append(study(axes[1], turns, deep, SIX, ORANGE, named('solver')))
     if not any(drawn):
         return None
-    alone = rates(player(runs, 'alone', 'easypro'), SEVEN)
+    alone = rates(player(runs, 'alone', 'easypro'), SIX)
     for axis, ticks, title in ((axes[0], ('0', say('10k'), say('100k'), say('1M')), 'moves from which the model was learned'), (axes[1], turns, 'turns looked ahead')):
         axis.axhline(np.mean(alone), color=BLUE, linewidth=1.4)
         axis.set_xticks(range(len(ticks)), ticks)
         axis.set_xlabel(say(title))
         percent(axis)
-    axes[1].annotate(say('agent alone'), (6, np.mean(alone)), xytext=(0, -11), textcoords='offset points', ha='right', color=GRAY, fontsize=8.5)
-    axes[0].set_ylabel(say('games won, mean of 7 levels'))
+    axes[1].annotate(say('agent alone'), (6, np.mean(alone)), xytext=(0, 4), textcoords='offset points', ha='right', color=GRAY, fontsize=8.5)
+    axes[0].set_ylabel(say('games won, mean of 6 new maps'))
     figure.legend(*axes[0].get_legend_handles_labels(), loc='lower center', bbox_to_anchor=(0.5, 0.9), ncols=2)
     return figure
 

@@ -231,7 +231,7 @@ class SourceTests(Case):
 
     def test_environments_by_name(self):
         self.assertEqual(level_name('MiniHack-Room-5x5-v0'), 'MiniHack-Room-5x5-v0')
-        with self.assertRaisesRegex(Exception, 'no such environment'):
+        with self.assertRaisesRegex(Exception, 'unknown level'):
             level_name('MiniHack-Moon-v0')
         _, metrics = self.play('MiniHack-Room-Random-5x5-v0')
         self.assertTrue(metrics['success'])

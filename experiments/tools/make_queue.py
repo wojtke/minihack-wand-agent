@@ -171,6 +171,13 @@ class Queue:
         self.compare(run, {f'depth{n}': self.player(self.agent(run), self.model_file(run), **SOLVER, sweeps=n) for n in (1, 2, 4, 8, 16, 32)},
                      [f'model-{run}'], STUDY, games, 'study-depth')
 
+    def shallow(self, run, games=100):
+        """One turn ahead with the weaker models of lessons(). The rules are no fair rival there: they expect the minotaur to come straight at
+        the player, whatever the model says. Here both players ask the same model for everything, and only the number of turns differs."""
+        few = [f'{n // 1000}k' for n in FEW]
+        self.compare(run, {f'{label}-depth1': self.player(self.agent(run), self.model_file(f'{run}-{label}'), **SOLVER, sweeps=1) for label in few},
+                     [f'model-{run}-{label}' for label in few], STUDY, games, 'study-shallow')
+
     def race(self, run, games=100):
         """Who reaches the wand first? The harder the race, the more there is to plan."""
         agent, model = self.agent(run), self.model_file(run)
@@ -368,6 +375,7 @@ def fill(queue, a):
         for seed in SEEDS:
             queue.lessons(f'easypro-s{seed}')
             queue.depth(f'easypro-s{seed}')
+            queue.shallow(f'easypro-s{seed}')
         for run in every:
             queue.race(run)
         for seed in SEEDS:

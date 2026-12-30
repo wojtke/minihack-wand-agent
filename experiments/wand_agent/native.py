@@ -63,10 +63,14 @@ def make_by_name(name):
     from nle.nethack import Command, CompassDirection
     ours = (*CompassDirection, Command.PICKUP, Command.ZAP, Command.FIRE)
     with TemporaryDirectory(prefix="wand-level-") as directory, chdir(directory):
-        try:
-            env = gym.make(name, observation_keys=OBSERVATIONS, actions=ours)
-        except TypeError:   # its constructor does not let us choose the inputs
-            env = gym.make(name, observation_keys=OBSERVATIONS)
+        # A constructor may not let us choose the inputs, or nothing at all.
+        for options in (dict(observation_keys=OBSERVATIONS, actions=ours), dict(observation_keys=OBSERVATIONS), {}):
+            try:
+                env = gym.make(name, **options)
+                break
+            except (TypeError, KeyError):
+                if not options:
+                    raise
     game, missing = env.unwrapped, []
     if "".join(chr(int(a)) for a in game.actions) != KEYS:
         missing = [chr(int(a)) for a in ours if a not in tuple(game.actions)]
