@@ -20,7 +20,7 @@ STUDY = 'Pro ArenaPillars Ring River Peek4 Peek6 Horde3'    # for the studies wi
 RACES = ' '.join(f'Arena:race={r}' for r in range(-2, 5))   # moves of head start to the wand
 SEEDS = 1, 2, 3
 FEW = 0, 10_000, 100_000   # moves that the weaker models learn from; the others from 1 000 000
-GROUPS = 'agents', 'models', 'pilots', 'trials', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
+GROUPS = 'agents', 'models', 'pilots', 'drawn', 'trials', 'planning', 'studies', 'student', 'muzero', 'older', 'unseen', 'maps', 'long'
 BATCH = 14 * 128   # moves in one iteration of PPO
 # What the planner uses of the screen model: which of these parts does it lack on maps that its model has not seen?
 PARTS = 'pace', 'player', 'monster', 'ray', 'bounce', 'goal', 'harm', 'place'
@@ -257,6 +257,17 @@ class Queue:
             f'--map-pool {self.runs}/map-pool --env-workers 0 {PILOT} {settings} --out {out}'], [out], after=['pilot-start'])
         self.search(f'{name}-s{seed}', out, f'pilot-{name}-s{seed}', (0, 16))
 
+    def drawn(self, name, seed):
+        """The trials once more, the same games, but every input is drawn as in training. An agent that hesitates between two good steps
+        may otherwise walk to and fro until the step limit: does it know less, or is it only less sure?"""
+        run = f'{name}-s{seed}'
+        out = self.runs / 'pilots' / (name if name == 'start' else run)
+        players = dict(net=f'search:model={out}/latest.npz,simulations=0,noise=1')
+        if name.split('-')[0] in ('pure', 'replay'):   # and with the search with which they have played in training
+            considered = 4 if name.startswith('pure') else 8
+            players['search'] = f'search:model={out}/latest.npz,simulations=24,considered={considered},noise=1'
+        self.compare(run, players, ['pilot-start' if name == 'start' else f'pilot-{run}'], TRAINED, 60, 'pilots-drawn', TRIAL)
+
     def from_nothing(self, task, name, seed):
         """Does it work at all? Tasks that PPO solves, without a trained agent to start from."""
         out, options = self.runs / 'pilots' / f'{task}-{name}-s{seed}', PILOTS[name].replace('--considered 4', '--considered 8')
@@ -306,6 +317,13 @@ def fill(queue, a):
             for name in ('none', 'pure'):
                 for seed in (1, 2):
                     queue.from_nothing(task, name, seed)
+
+    def drawn():
+        queue.use(a.planning_code)
+        for name in ('replay-5m', 'none-5m', 'none', 'replay', 'pure', *(n for n in PILOTS if n not in ('none', 'replay', 'pure'))):
+            for seed in (1, 2):
+                queue.drawn(name, seed)
+        queue.drawn('start', 1)
 
     def trials():
         """The planner with the finished agents, on trial games: is there anything left to repair before the official evaluation?"""
@@ -374,7 +392,7 @@ def fill(queue, a):
         queue.use(a.code)
         queue.train('all', 1, 'long-s1', '--steps 100000000')
 
-    jobs = dict(zip(GROUPS, (agents, models, pilots, trials, planning, studies, student, muzero, older, unseen, maps, long)))
+    jobs = dict(zip(GROUPS, (agents, models, pilots, drawn, trials, planning, studies, student, muzero, older, unseen, maps, long)))
     for name in a.groups or GROUPS:
         if name != 'muzero' or a.muzero is not None:   # its settings are decided by short trials first
             jobs[name]()

@@ -102,7 +102,9 @@ python -m wand_agent.evaluate --model search:model=runs/muzero/x/latest.npz,simu
 python -m wand_agent.apprentice --agent runs/x/latest.npz --model runs/models/x.npz --keep runs/x/latest.npz --out runs/apprentice/x
 ```
 
-**All runs of the report.** [make_queue.py](experiments/tools/make_queue.py) writes the list of all trainings and evaluations, about 280 jobs, and `polite_queue.py` works through it. Each job runs a frozen copy of the code (`git archive <commit> experiments | tar -x -C runs/code-<commit>`), so that later changes cannot touch runs in progress.
+MuZero plays its first choice by default. `noise=1` draws every input as in training, `simulations=0,noise=1` from the network alone: an agent that hesitates between two good steps may otherwise walk to and fro until the step limit.
+
+**All runs of the report.** [make_queue.py](experiments/tools/make_queue.py) writes the list of all trainings and evaluations, about 290 jobs, and `polite_queue.py` works through it. Each job runs a frozen copy of the code (`git archive <commit> experiments | tar -x -C runs/code-<commit>`), so that later changes cannot touch runs in progress.
 
 ```sh
 python tools/make_queue.py --code runs/code-<commit>/experiments --planning-code runs/code-<commit>/experiments

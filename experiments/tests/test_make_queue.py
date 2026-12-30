@@ -60,7 +60,7 @@ class MakeQueueTests(unittest.TestCase):
         for player in players:
             if player.startswith('plan:'):
                 parse(player)
-        for setting in 'solve=1', 'hunt=0', 'horizon=30', 'rules=0', 'sweeps=1', 'model=real', 'simulations=16':
+        for setting in 'solve=1', 'hunt=0', 'horizon=30', 'rules=0', 'sweeps=1', 'model=real', 'simulations=16', 'noise=1':
             self.assertTrue(any(setting in p for p in players), setting)
         self.assertIn('Arena:race=-2', levels)
         for level in levels:
@@ -70,7 +70,7 @@ class MakeQueueTests(unittest.TestCase):
         for job in self.make()['jobs']:
             for part in job['command'][-1].split(' && '):
                 if 'wand_agent.evaluate' in part:
-                    trial = '/pilots-eval/' in part or '/trials/' in part
+                    trial = any(folder in part for folder in ('/pilots-eval/', '/pilots-drawn/', '/trials/'))
                     self.assertEqual('--seed-start 360000000' in part, trial, part)
 
     def test_a_part_of_the_jobs_can_go_to_another_computer(self):

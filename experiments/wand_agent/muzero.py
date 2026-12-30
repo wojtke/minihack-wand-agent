@@ -282,11 +282,13 @@ def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0,
 
 
 class MuZeroAgent:
-    """Agent interface (agents.py): searches before every input, without noise."""
+    """Agent interface (agents.py): searches before every input. noise=0: always its first choice; noise=1: draws the input
+    as in training (without simulations: from the policy), so it gets out of a loop in which its first choice would stay."""
     macro = False
 
-    def __init__(self, net, simulations=16, considered=8, trust=0.1, gamma=0.99, limit=0.0):
-        self.fast, self.settings = Fast(net), dict(simulations=simulations, considered=considered, trust=trust, gamma=gamma, limit=limit)
+    def __init__(self, net, simulations=16, considered=8, trust=0.1, gamma=0.99, limit=0.0, noise=0.0, seed=0):
+        self.fast, self.rng = Fast(net), np.random.default_rng(seed)
+        self.settings = dict(simulations=simulations, considered=considered, trust=trust, gamma=gamma, limit=limit, noise=noise)
         self.on_item, self.text = layout(net.agent.meta['obs_dim'])
         self.memory = net.memory
         self.reset()
@@ -297,7 +299,7 @@ class MuZeroAgent:
     def act(self, obs):
         state, logits, value = self.fast.observe(np.asarray(obs, np.float32)[None], self.h, self.c)
         _, self.h, self.c = state
-        action, _, _ = search(self.fast, state, logits, value, rng=None, noise=0.0, **self.settings)
+        action, _, _ = search(self.fast, state, logits, value, rng=self.rng, **self.settings)
         return int(action[0])
 
 

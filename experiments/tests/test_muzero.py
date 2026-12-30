@@ -125,6 +125,27 @@ class NetworkTests(unittest.TestCase):
             obs = rng.normal(size=obs_dim(text=True)).astype(np.float32)
             self.assertEqual(plain.act(obs), ppo.act(obs))
 
+    def test_with_noise_the_agent_draws_from_its_policy(self):
+        torch.manual_seed(0)
+        from wand_agent.features import obs_dim
+        net = MuZeroNet(ActorCritic(obs_dim(text=True), 11, (16, 16), 'relu', True, 8, 2), 32)
+        obs = np.random.default_rng(0).normal(size=obs_dim(text=True)).astype(np.float32)
+        agent = MuZeroAgent(net, simulations=0, noise=1, seed=1)
+        _, logits, _ = agent.fast.observe(obs[None], agent.h, agent.c)
+        wanted = np.exp(logits[0] - logits[0].max())
+        wanted /= wanted.sum()
+        counts = np.zeros(11)
+        for _ in range(4000):
+            agent.reset()
+            counts[agent.act(obs)] += 1
+        np.testing.assert_allclose(counts / 4000, wanted, atol=0.035)
+        searching = MuZeroAgent(net, simulations=8, noise=1, seed=1)
+        moves = set()
+        for _ in range(100):
+            searching.reset()
+            moves.add(searching.act(obs))
+        self.assertGreater(len(moves), 3)   # different inputs in the same situation
+
 
 class LearningTests(unittest.TestCase):
     def test_model_learns_rewards_and_the_end_of_the_game(self):
