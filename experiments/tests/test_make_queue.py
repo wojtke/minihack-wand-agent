@@ -60,7 +60,7 @@ class MakeQueueTests(unittest.TestCase):
         for player in players:
             if player.startswith('plan:'):
                 parse(player)
-        for setting in 'solve=1', 'hunt=0', 'horizon=30', 'rules=0', 'sweeps=1', 'model=real', 'simulations=16', 'noise=1':
+        for setting in 'solve=1', 'hunt=0', 'horizon=30', 'rules=0', 'sweeps=1', 'model=real', 'simulations=16', 'noise=1', 'rescale=1':
             self.assertTrue(any(setting in p for p in players), setting)
         self.assertIn('Arena:race=-2', levels)
         for level in levels:
@@ -72,6 +72,11 @@ class MakeQueueTests(unittest.TestCase):
                 if 'wand_agent.evaluate' in part:
                     trial = any(folder in part for folder in ('/pilots-eval/', '/pilots-drawn/', '/trials/'))
                     self.assertEqual('--seed-start 360000000' in part, trial, part)
+
+    def test_a_network_plays_with_the_values_it_was_trained_with(self):
+        for job in self.make()['jobs']:
+            for player in re.findall(r'--model "(search:[^"]*simulations=[1-9][^"]*)"', job['command'][-1]):
+                self.assertEqual('rescale=1' in player, '/rescaled-s' in player, player)
 
     def test_a_part_of_the_jobs_can_go_to_another_computer(self):
         jobs = self.make('--groups', 'maps', 'long', '--python', '/other/python')['jobs']

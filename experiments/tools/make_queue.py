@@ -44,7 +44,11 @@ PILOTS = dict(none='--gradient 1 --simulations 0 --imitate 0',                 #
               both='--gradient 1 --simulations 16 --limit 1 --imitate 1',      # the search plays and teaches
               pure='--gradient 0 --simulations 24 --considered 4 --imitate 1',   # as published: no policy gradient, no limit
               # the same with the settings that learn Easy from nothing: it learns from its last 10 batches of games, not only from the newest one
-              replay='--gradient 0 --simulations 24 --considered 8 --imitate 1 --replay 10 --columns 14 --learning-rate 0.0005 --shared 1')
+              replay='--gradient 0 --simulations 24 --considered 8 --imitate 1 --replay 10 --columns 14 --learning-rate 0.0005 --shared 1',
+              # and closer to the paper: no reward for being unsure; and the values in a situation stretched to 0 ... 1 before they change the policy
+              certain='--gradient 0 --simulations 24 --considered 8 --imitate 1 --replay 10 --columns 14 --learning-rate 0.0005 --shared 1 --entropy 0',
+              rescaled='--gradient 0 --simulations 24 --considered 8 --imitate 1 --replay 10 --columns 14 --learning-rate 0.0005 --shared 1 --entropy 0 --rescale 1')
+SEARCHING = 'pure', 'replay', 'certain', 'rescaled'   # the search plays in training, without a limit
 
 
 def saved(moves):
@@ -236,9 +240,9 @@ class Queue:
 
     # --- MuZero ---
 
-    def search(self, name, model, after, simulations):
+    def search(self, name, model, after, simulations, more=''):
         """The same network with searches of different size before every move; "free" without a limit."""
-        self.compare(name, {str(n): f'search:model={model}/latest.npz,simulations={str(n).removesuffix("free")}' + ('' if 'free' in str(n) else ',limit=1')
+        self.compare(name, {str(n): f'search:model={model}/latest.npz,simulations={str(n).removesuffix("free")}' + ('' if 'free' in str(n) else ',limit=1') + more
                             for n in simulations}, [after], TRAINED, 60, 'pilots-eval', TRIAL)
 
     def pilot_start(self, run='all-s1', moves=5_001_472):
@@ -250,12 +254,27 @@ class Queue:
         self.search('start-s1', out, 'pilot-start', (0, 4, 16, 64, '16free', '64free'))
 
     def pilot(self, name, seed, steps=1_000_000):
-        settings, name = PILOTS[name], name + (f'-{steps // 1_000_000}m' if steps > 1_000_000 else '')
+        kind, settings, name = name, PILOTS[name], name + (f'-{steps // 1_000_000}m' if steps > 1_000_000 else '')
         out = self.runs / 'pilots' / f'{name}-s{seed}'
         self.add(f'pilot-{name}-s{seed}', [
             f'{self.python} -m wand_agent.muzero --init-from {self.runs}/pilots/start/latest.npz --steps {steps} --seed {seed} '
             f'--map-pool {self.runs}/map-pool --env-workers 0 {PILOT} {settings} --out {out}'], [out], after=['pilot-start'])
-        self.search(f'{name}-s{seed}', out, f'pilot-{name}-s{seed}', (0, 16))
+        self.search(f'{name}-s{seed}', out, f'pilot-{name}-s{seed}', (0, 16), ',rescale=1' if kind == 'rescaled' else '')
+
+    @staticmethod
+    def searching(name, out):
+        """The network with the search of its training."""
+        return (f'search:model={out}/latest.npz,simulations=24,considered={4 if name.startswith("pure") else 8}'
+                + (',rescale=1' if name.startswith('rescaled') else ''))
+
+    def final(self, name, seed):
+        """The longest trials on the official games: alone and with the search of its training, always the first choice or drawn."""
+        out = self.runs / 'pilots' / f'{name}-s{seed}'
+        players = dict(net=f'search:model={out}/latest.npz,simulations=0')
+        if name.split('-')[0] in SEARCHING:
+            players['search'] = self.searching(name, out)
+        self.compare(f'{name}-s{seed}', players | {f'{label}-drawn': f'{player},noise=1' for label, player in players.items()},
+                     [f'pilot-{name}-s{seed}'], folder='muzero-official')
 
     def drawn(self, name, seed):
         """The trials once more, the same games, but every input is drawn as in training. An agent that hesitates between two good steps
@@ -263,9 +282,8 @@ class Queue:
         run = f'{name}-s{seed}'
         out = self.runs / 'pilots' / (name if name == 'start' else run)
         players = dict(net=f'search:model={out}/latest.npz,simulations=0,noise=1')
-        if name.split('-')[0] in ('pure', 'replay'):   # and with the search with which they have played in training
-            considered = 4 if name.startswith('pure') else 8
-            players['search'] = f'search:model={out}/latest.npz,simulations=24,considered={considered},noise=1'
+        if name.split('-')[0] in SEARCHING:   # and with the search with which they have played in training
+            players['search'] = self.searching(name, out) + ',noise=1'
         self.compare(run, players, ['pilot-start' if name == 'start' else f'pilot-{run}'], TRAINED, 60, 'pilots-drawn', TRIAL)
 
     def from_nothing(self, task, name, seed):
@@ -324,6 +342,9 @@ def fill(queue, a):
             for seed in (1, 2):
                 queue.drawn(name, seed)
         queue.drawn('start', 1)
+        for name in ('replay-5m', 'none-5m'):
+            for seed in (1, 2):
+                queue.final(name, seed)
 
     def trials():
         """The planner with the finished agents, on trial games: is there anything left to repair before the official evaluation?"""

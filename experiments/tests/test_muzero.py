@@ -70,6 +70,21 @@ class SearchTests(unittest.TestCase):
         self.assertGreater(self.look([2], 60, trust=1.0, limit=0.01)[2][0], 0.5 * self.look([2], 60, trust=1.0)[2][0])
         self.assertEqual(self.look([2], 60, trust=1.0, limit=0.01)[1][0].argmax(), 1)
 
+    def test_rescaled_values_make_small_differences_as_loud_as_large_ones(self):
+        """The same game with prizes a hundred times smaller: as published the search is as sure as before, without rescaling it hardly
+        changes the policy."""
+        class Quiet(KnownGame):
+            def imagine(self, *args):
+                state, reward, *rest = super().imagine(*args)
+                return (state, reward / 100, *rest)
+        start, blank = np.array([[3.]]), np.zeros((1, 1))
+        policy = lambda game, rescale: search(game, (start, blank, blank), np.zeros((1, 3)), np.zeros(1), 30, np.random.default_rng(0),
+                                              noise=0.0, rescale=rescale)[1][0]
+        np.testing.assert_allclose(policy(KnownGame(), 1), policy(Quiet(), 1), atol=0.02)
+        self.assertGreater(policy(Quiet(), 1).max(), 0.6)
+        self.assertLess(policy(Quiet(), 0).max(), 0.4)
+        self.assertEqual(policy(Quiet(), 1).argmax(), 1)
+
     def test_no_simulations_returns_the_policy(self):
         logits = np.log([[0.2, 0.5, 0.3]])
         action, policy, value = search(None, (np.zeros((1, 1)),) * 3, logits, np.array([0.7]), 0, None, noise=0.0)

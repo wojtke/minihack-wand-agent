@@ -215,13 +215,15 @@ def completed(q, visits, prior, value):
     return np.where(tried, q, (value[:, None] + total * mean) / (total + 1))
 
 
-def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0, considered=8, trust=0.1, limit=0.0):
+def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0, considered=8, trust=0.1, limit=0.0, rescale=0):
     """Gumbel MuZero search for B situations at once.
 
     model.imagine(e, h, c, action): the learned model. noise: 1 while training (tries different inputs),
     0 for play. trust: weight of Q against the policy; a difference of 1 in return outweighs a policy
     ratio of about exp(50 * trust). limit: if not 0, the search changes the logits of the policy by at most so much; only
-    in the real situation: in the imagined ones it looks for what is best according to the model.
+    in the real situation: in the imagined ones it looks for what is best according to the model. rescale=1: as published, the
+    values of the inputs in a situation are first stretched to 0 ... 1, so the best and the worst always differ by the same
+    amount, trust * (50 + visits), however small the real difference is; with 0 a small difference changes the policy little.
     Returns (input [B], improved policy [B, A], value of the situation [B]).
     """
     n, actions = logits.shape
@@ -244,7 +246,8 @@ def search(model, state, logits, value, simulations, rng, gamma=0.99, noise=1.0,
         """trust * Q (completed) and the visits of the inputs at each game's current node."""
         count = visits[g, node]
         q = completed(total[g, node] / np.maximum(count, 1), count, np.exp(prior[g, node]), values[g, node])
-        bonus = trust * (50 + count.max(-1, keepdims=True)) * q
+        low, high = q.min(-1, keepdims=True), q.max(-1, keepdims=True)
+        bonus = trust * (50 + count.max(-1, keepdims=True)) * ((q - low) / np.maximum(high - low, 1e-8) if rescale else q)
         if limit and not node.any():   # measured from what the policy itself would get
             bonus = np.clip(bonus - (np.exp(prior[g, node]) * bonus).sum(-1, keepdims=True), -limit, limit)
         return bonus, count, q
@@ -286,9 +289,9 @@ class MuZeroAgent:
     as in training (without simulations: from the policy), so it gets out of a loop in which its first choice would stay."""
     macro = False
 
-    def __init__(self, net, simulations=16, considered=8, trust=0.1, gamma=0.99, limit=0.0, noise=0.0, seed=0):
+    def __init__(self, net, simulations=16, considered=8, trust=0.1, gamma=0.99, limit=0.0, noise=0.0, rescale=0, seed=0):
         self.fast, self.rng = Fast(net), np.random.default_rng(seed)
-        self.settings = dict(simulations=simulations, considered=considered, trust=trust, gamma=gamma, limit=limit, noise=noise)
+        self.settings = dict(simulations=simulations, considered=considered, trust=trust, gamma=gamma, limit=limit, noise=noise, rescale=rescale)
         self.on_item, self.text = layout(net.agent.meta['obs_dim'])
         self.memory = net.memory
         self.reset()
@@ -451,8 +454,8 @@ def teach_model(net, lessons, updates, c, rng, batch=512):
 WEIGHTS = dict(policy=1.0, value=0.5, model_policy=1.0, model_value=0.5, reward=5.0, end=1.0, features=2.0)
 DEFAULTS = dict(copies=2, simulations=16, considered=8, trust=0.1, unroll=5, unroll_share=0.5, updates=8, columns=14, replay=20,
                 num_steps=128, model_steps=500_000, model_updates=20_000, learning_rate=1e-4, model_learning_rate=5e-4, width=256,
-                gradient=0.0, imitate=1.0, advice=0.0, advice_from=0.0, advice_to=1e9, entropy=0.0, limit=0.0, act='search', shared=1, max_grad_norm=1.0, warmup=20, save_every=500_000,
-                log_every=10, keep_lessons=0)
+                gradient=0.0, imitate=1.0, advice=0.0, advice_from=0.0, advice_to=1e9, entropy=0.0, limit=0.0, rescale=0, act='search', shared=1, max_grad_norm=1.0, warmup=20,
+                save_every=500_000, log_every=10, keep_lessons=0)
 
 
 def main():
@@ -591,7 +594,7 @@ def train(c, out, agent=None):
                         state, logits, value = fast.observe(g.obs, g.h, g.m)
                         # The first real steps only teach the model: the given agent plays as it is.
                         action, policy, _ = search(fast, state, logits, value, 0 if model_only else c['simulations'], rng, gamma,
-                                                   1.0, c['considered'], c['trust'], c['limit'])
+                                                   1.0, c['considered'], c['trust'], c['limit'], c['rescale'])
                         changed += int((policy.argmax(1) != logits.argmax(1)).sum())
                         own = log_softmax(logits)
                         gap = np.log(np.maximum(policy, 1e-12)) - own

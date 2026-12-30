@@ -2,6 +2,7 @@
 # // START GENAI — Claude, 24.12.2026
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,68 @@ class LevelFileTests(unittest.TestCase):
         for bad in (['5', '5'], [], ['nothing.txt'], [str(2**31)]):
             with self.assertRaises((ValueError, OSError)):
                 numbers(bad)
+
+
+THEIRS = """
+from gymnasium.envs.registration import register
+from minihack import MiniHackSkill
+from nle.nethack import ACTIONS, CompassDirection
+
+LEVEL = '''MAZE: "mylevel", ' '
+FLAGS:hardfloor
+INIT_MAP: solidfill,' '
+GEOMETRY:center,center
+MAP
+.....
+ENDMAP
+REGION:(0,0,4,0),lit,"ordinary"
+BRANCH:(0,0,0,0),(1,0,1,0)
+STAIR:(4,0),down
+'''
+
+class Theirs(MiniHackSkill):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, des_file=LEVEL, **kwargs)
+
+class Fixed(Theirs):
+    def __init__(self, observation_keys, max_episode_steps=250):   # it chooses the inputs itself
+        super().__init__(actions=ACTIONS, observation_keys=observation_keys)
+
+class Few(Theirs):
+    def __init__(self, **kwargs):
+        super().__init__(**{**kwargs, 'actions': tuple(CompassDirection)})
+
+for name in ('Theirs', 'Fixed', 'Few'):
+    register(id=f'Test-{name}-v0', entry_point=lambda name=name, **kwargs: globals()[name](**kwargs))
+"""
+
+
+class ForeignEnvironmentTests(unittest.TestCase):
+    """The instructor may hand out a Python file with her own environments."""
+
+    def test_environments_from_a_file_are_played_with_our_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'theirs.py').write_text(THEIRS)
+            environment = dict(os.environ, MINIHACK_EXTRA=f'{folder}/theirs.py')
+            command = [sys.executable, '-W', 'ignore', '-m', 'wand_agent.evaluate', '--model', 'random', '--games', '3', '--workers', '2']
+            subprocess.run([*command, '--levels', 'Test-Theirs-v0', 'Test-Fixed-v0', '--out', f'{folder}/out.json'], cwd=ROOT, check=True,
+                           capture_output=True, env=environment)
+            levels = json.loads(Path(folder, 'out.json').read_text())['levels']
+            few = subprocess.run([*command, '--levels', 'Test-Few-v0', '--out', f'{folder}/few.json'], cwd=ROOT, capture_output=True, text=True,
+                                 env=environment)
+        games = [[(e['seed'], e['steps'], e['success']) for e in levels[f'Test-{name}-v0']['episodes']] for name in ('Theirs', 'Fixed')]
+        self.assertEqual(*games)   # the same 11 inputs, the same games
+        self.assertGreater(levels['Test-Theirs-v0']['wins'], 0)   # the stairs are four steps away
+        self.assertRegex(few.stderr, r"Test-Few-v0 does not have \[',', 'z', 'f'\]")
+
+    def test_a_game_on_a_file_or_on_any_environment_can_be_shown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'mine.des').write_text(map_for('Arena', 3).to_des())
+            for which in (['--level-file', f'{folder}/mine.des', '--horizon', '20'], ['--level', 'MiniHack-Room-5x5-v0']):
+                out = Path(folder, f'{which[0]}.html')
+                subprocess.run([sys.executable, '-W', 'ignore', '-m', 'wand_agent.replay', '--model', 'random', *which, '--seed', '100000001', '--out', str(out)],
+                               cwd=ROOT, check=True, capture_output=True)
+                self.assertGreater(out.stat().st_size, 10_000)
 
 
 class KnobTests(unittest.TestCase):

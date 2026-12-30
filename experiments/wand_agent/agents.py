@@ -105,7 +105,7 @@ def load_agent(spec, seed=0, sample=False):
     if spec.startswith('search:'):
         from .muzero import MuZeroAgent, load
         settings = dict(item.split('=', 1) for item in spec.partition(':')[2].split(','))
-        kinds = dict(simulations=int, considered=int, trust=float, limit=float, noise=float)
+        kinds = dict(simulations=int, considered=int, trust=float, limit=float, noise=float, rescale=int)
         return MuZeroAgent(load(settings.pop('model')), seed=seed, **{k: kinds[k](v) for k, v in settings.items()})
     path = Path(spec)
     with np.load(path, allow_pickle=False) as data:
@@ -117,7 +117,7 @@ def load_agent(spec, seed=0, sample=False):
         return PPOAgent(load_model(path), sample=sample, seed=seed)
     if kind == 'muzero':
         from .muzero import MuZeroAgent, load
-        return MuZeroAgent(load(path))
+        return MuZeroAgent(load(path), noise=float(sample), seed=seed)
     raise ValueError(f'Unknown checkpoint kind {kind!r} in {path}')
 
 

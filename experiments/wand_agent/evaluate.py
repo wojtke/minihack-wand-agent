@@ -10,7 +10,7 @@ A list of games instead of a range of seeds (numbers, or files with numbers):
     python -m wand_agent.evaluate --model runs/x/latest.npz --levels Hard Pro --seeds seeds.txt --out runs/test.json
 A seed means the same as in MiniHack(seeds=[...]), that is env.seed(s, s, reseed=False). env.reset(seed=s) alone does not seed
 the game in this version of NLE.
-Other MiniHack environments by name:
+Other MiniHack environments by name (MINIHACK_EXTRA=file.py in front of the command: also those that this file registers):
     python -m wand_agent.evaluate --model runs/x/latest.npz --levels MiniHack-Room-Dark-15x15-v0 --games 20 --out runs/room.json
 """
 import argparse
@@ -19,6 +19,8 @@ import json
 import math
 import multiprocessing as mp
 import re
+import sys
+from collections import Counter
 from pathlib import Path
 
 import gymnasium as gym
@@ -39,20 +41,26 @@ def wilson(wins, games):
 
 
 def level_name(name):
-    if name.startswith('MiniHack-'):   # any environment by its name; only wins are comparable, rewards may be others
-        if name not in gym.registry:
-            raise argparse.ArgumentTypeError(f'no such environment: {name}')
+    if name in gym.registry:   # any environment by its name; only wins are comparable, rewards may be others
         return name
     if name.partition(':')[0] not in (MAP_LEVEL_NAMES if ':' in name else ALL_LEVELS):
-        raise argparse.ArgumentTypeError(f'unknown level {name!r}; choose from {", ".join(ALL_LEVELS)}')
+        raise argparse.ArgumentTypeError(f'unknown level {name!r}; choose from {", ".join(ALL_LEVELS)}, or an environment that is registered (MINIHACK_EXTRA)')
     return name
+
+
+def cause_of_death(env):
+    """In the words of NetHack. It is read from the memory of the game, so another build may refuse; that must not end an evaluation."""
+    try:
+        return killer(env.native)
+    except (AttributeError, OSError, ValueError):
+        return 'unknown'
 
 
 def outcome(env, seed, metrics):
     """What is kept of a finished game: its metrics, was the wand taken, was a minotaur killed, and what killed the player."""
     killed = env.kills or metrics['success'] and str(env.level).startswith('Easy')   # there the kill ends the game
     return dict(seed=seed, **metrics, wand=env.armed, killed=bool(killed),
-                **(dict(killer=killer(env.native)) if metrics['end_status'] == 'DEATH' else {}))
+                **(dict(killer=cause_of_death(env)) if metrics['end_status'] == 'DEATH' else {}))
 
 
 def play_games(agent, level, seeds):
@@ -92,9 +100,10 @@ def evaluate_level(args):
     # Same agent seed for every level, so a level's result does not depend on the others.
     agent, games = load_agent(model, seed=seeds[0], sample=sample), len(seeds)
     rows = play_games(agent, level, seeds)
-    wins = sum(row['success'] for row in rows)
+    wins, ends = sum(row['success'] for row in rows), Counter(row['end_status'] for row in rows)
     extra = dict(planner=agent.totals) if hasattr(agent, 'totals') else {}
     return level if isinstance(level, str) else level.name, dict(extra, games=games, wins=wins, success_rate=wins/games,
+                       kills=sum(row['killed'] for row in rows), deaths=ends['DEATH'], step_limit=ends['ABORTED'],
                        wilson_95=wilson(wins, games),
                        native_mean_return=sum(row['native_return'] for row in rows)/games,
                        mean_steps=sum(row['steps'] for row in rows)/games, episodes=rows)
@@ -139,6 +148,7 @@ def main():
         levels = [LevelFile(str(f), a.horizon, a.autopickup) for f in a.level_files]
         if len({level.name for level in levels}) < len(levels): p.error('Level files need different names')
     jobs = [(a.model, level, seeds, a.sample) for level in levels]
+    print(f'{len(seeds)} games per level, seeds {seeds[0]} ... {seeds[-1]}', file=sys.stderr, flush=True)
     with mp.get_context('spawn').Pool(min(a.workers, len(jobs))) as pool:
         for level, result in pool.imap(evaluate_level, jobs):
             report['levels'][level] = result

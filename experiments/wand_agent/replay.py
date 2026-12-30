@@ -4,6 +4,7 @@
 
 Several --model paths (e.g. runs/best/step-*.npz) play the same level and seed,
 and the viewer switches between them, which shows how the agent changed in training.
+--level is one of our levels or the name of a registered environment; --level-file plays a des-file.
 Greedy games are the same games evaluate.py plays for that seed. With --sample the
 action generator is seeded by the game seed, so a sampled game is repeatable on its
 own, but it is not the game evaluate.py --sample played (that one shares one
@@ -16,7 +17,8 @@ from pathlib import Path
 import torch
 
 from .agents import load_agent
-from .native import LEVELS
+from .evaluate import level_name
+from .maps import LevelFile
 from .trajectory import checkpoint_label, record_game
 from .viz_html import attach_tiles, page, write
 
@@ -51,7 +53,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--model', nargs='+', required=True,
                    help="Checkpoint path(s), 'random' or 'oracle[:risky=1,jitter=0.15,detours=1,seed=381]' (solvability.py)")
-    p.add_argument('--level', choices=LEVELS, required=True)
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument('--level', type=level_name)
+    which.add_argument('--level-file', type=Path)
+    p.add_argument('--horizon', type=int, default=1000, help='Action limit on a --level-file')
+    p.add_argument('--autopickup', action='store_true', help='--level-file: pick objects up by walking onto them')
     p.add_argument('--seed', type=int, required=True)
     p.add_argument('--sample', action='store_true', help='PPO: draw actions from the policy instead of the most likely one')
     p.add_argument('--on-item', action='store_true',
@@ -65,10 +71,10 @@ def main():
     if not 0 <= a.seed < 2**31:
         p.error('Invalid seed')
     torch.set_num_threads(1)
-    games = []
+    level, games = a.level or LevelFile(str(a.level_file), a.horizon, a.autopickup), []
     for model in a.model:
         agent = load_agent(model, seed=a.seed, sample=a.sample)
-        game = record_game(agent, a.level, a.seed, label=model if model == 'random' or model.startswith('oracle') else checkpoint_label(model),
+        game = record_game(agent, level, a.seed, label=model if model == 'random' or model.startswith('oracle') else checkpoint_label(model),
                            on_item=a.on_item, text_input=a.text)
         game['model'] = model
         games.append(game)
@@ -76,7 +82,7 @@ def main():
         print(f"{game['label']}: {s['end_status']} after {s['steps']} actions, return {s['native_return']:.2f}, "
               f"visited {s['visited']} squares", flush=True)
     policy = 'losowanie z rozkładu' if a.sample else 'greedy'
-    title = f'{a.level}, seed {a.seed}'
+    title = f'{a.level or level.name}, seed {a.seed}'
     data = attach_tiles(dict(title=title, subtitle=f"{', '.join(g['label'] for g in games)} · {policy}", games=games), games)
     if a.json:
         write(a.json, json.dumps(games, ensure_ascii=False) + '\n')

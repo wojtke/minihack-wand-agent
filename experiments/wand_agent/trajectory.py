@@ -34,7 +34,7 @@ import torch
 from .agents import PPOAgent, QAgent
 from .env import MACRO_NAMES, AgentEnv, has_wand
 from .features import DIM, MONSTER, OBJECT, layout
-from .native import HORIZONS, KEYS, text
+from .native import KEYS, text
 from .truth import CMAP_ASCII, player_position, read_level
 
 WAND, MINOTAUR = ord('/'), ord('H')
@@ -269,6 +269,7 @@ def record_game(agent, level, seed, label='', on_item=False, text_input=False):
     on_item = uses_on_item(agent, on_item)
     text_input = uses_text(agent, text_input)
     env, extra = _env(level, agent.macro, on_item, text_input)
+    horizon = env.native.unwrapped._max_episode_steps
 
     def observe(obs, done=False):
         if extra is None:
@@ -331,7 +332,7 @@ def record_game(agent, level, seed, label='', on_item=False, text_input=False):
         board['legend'].update(extra)
     generated = not isinstance(level, str)   # a generated map (maps.MapSpec)
     return dict(label=label, level=level.name if generated else level, seed=int(seed),
-                horizon=level.horizon if generated else HORIZONS[level],
+                horizon=horizon,
                 policy='sample' if getattr(agent, 'sample', False) else 'greedy', on_item=on_item, text=text_input,
                 actions=names, value_heads=value_heads, result=metrics,
                 map=board, truth=full, frames=frames, steps=steps, summary=summarize(frames, steps, names, metrics))

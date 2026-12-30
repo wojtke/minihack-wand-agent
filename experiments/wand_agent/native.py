@@ -1,5 +1,7 @@
 """Small, reproducible entry point to the unmodified MiniHack tasks."""
 
+import importlib.util
+import os
 import re
 from contextlib import chdir
 from tempfile import TemporaryDirectory
@@ -8,6 +10,12 @@ import gymnasium as gym
 import minihack  # noqa: F401 - registers the environments
 
 from . import mirrored  # noqa: F401 - registers the mirrored Easy-Hard
+
+# Python files of others that register environments, e.g. MINIHACK_EXTRA=their_levels.py (several: with ":" between them). A variable
+# of the shell and not an option, so that every process that plays games knows them.
+for number, path in enumerate(filter(None, os.environ.get("MINIHACK_EXTRA", "").split(os.pathsep))):
+    spec = importlib.util.spec_from_file_location(f"minihack_extra_{number}", path)
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
 
 LEVELS = ("Easy", "Medium", "Hard", "Pro")
 KEYS = "kljhunby,zf"
@@ -50,14 +58,24 @@ def make_env(variant="Hard", actions="Restricted", *, pixels=False):
 
 
 def make_by_name(name):
-    """Any environment that MiniHack or a project built on it has registered, for example MiniHack-Room-15x15-v0, played with
-    our 11 inputs (they are a part of the full set of inputs; an environment that fixes its own set keeps it)."""
+    """Any environment that MiniHack or somebody else has registered (MINIHACK_EXTRA), for example MiniHack-Room-15x15-v0, played with
+    our 11 inputs, also if it chooses its own set of inputs, as long as ours are among them."""
     from nle.nethack import Command, CompassDirection
+    ours = (*CompassDirection, Command.PICKUP, Command.ZAP, Command.FIRE)
     with TemporaryDirectory(prefix="wand-level-") as directory, chdir(directory):
-        env = MiniHackEnv(gym.make(name, observation_keys=OBSERVATIONS, actions=(*CompassDirection, Command.PICKUP, Command.ZAP, Command.FIRE)))
-    if "".join(chr(int(a)) for a in env.unwrapped.actions) != KEYS:
-        raise ValueError(f"{name} does not take the inputs {KEYS}")
-    return env
+        try:
+            env = gym.make(name, observation_keys=OBSERVATIONS, actions=ours)
+        except TypeError:   # its constructor does not let us choose the inputs
+            env = gym.make(name, observation_keys=OBSERVATIONS)
+    game, missing = env.unwrapped, []
+    if "".join(chr(int(a)) for a in game.actions) != KEYS:
+        missing = [chr(int(a)) for a in ours if a not in tuple(game.actions)]
+        game.actions, game.action_space = ours, gym.spaces.Discrete(len(ours))
+    missing += [key for key in OBSERVATIONS if key not in game.observation_space.spaces]
+    if missing:
+        env.close()
+        raise ValueError(f"{name} does not have {missing}, which our agents need")
+    return MiniHackEnv(env)
 
 
 def text(array):

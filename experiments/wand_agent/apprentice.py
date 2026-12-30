@@ -200,7 +200,7 @@ def learn(net, lessons, updates, rng, size=4096, learning_rate=3e-4, value_weigh
         return dict(policy=rows[:, 0].sum() / 5, value=rows[:, 1].sum() / 5, like_the_planner=rows[:, 2].sum() / max(rows[:, 3].sum(), 1e-9))
 
     report = dict(before=test(), checks=[])
-    best, kept = report['before'].get('policy', np.inf), None
+    best, kept = report['before'].get('policy', np.inf), {name: v.clone() for name, v in net.state_dict().items()} if parts[1] else None
     optimizer = torch.optim.Adam(net.parameters(), learning_rate, eps=1e-5)
     net.train()
     for update in range(updates):
