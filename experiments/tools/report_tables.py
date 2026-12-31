@@ -65,7 +65,7 @@ def sides(runs):
 
 def trials(runs):
     """Of the games on the new maps, how many with a killed minotaur? Of these, how many ended on the stairs, how many ran out of time?"""
-    for name in ('start', 'none', 'weak', 'self', 'behave', 'target', 'advice', 'loud', 'quiet', 'loud5', 'both', 'advice5', 'pure', 'replay'):
+    for name in ('start', 'none', 'weak', 'self', 'behave', 'target', 'advice', 'loud', 'quiet', 'loud5', 'both', 'advice5', 'pure', 'replay', 'certain', 'rescaled'):
         cells = []
         for path in sorted((runs / 'pilots-eval').glob(f'{name}-s*-0.json')):
             levels = json.loads(path.read_text())['levels']

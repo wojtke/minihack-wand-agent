@@ -411,9 +411,9 @@ def fill(queue, a):
             queue.compare(run, dict(solver=queue.player(queue.agent(run), queue.model_file(run), **SOLVER)), [f'model-{run}'])
 
     def maps():
-        """How many different maps does an agent need?"""
+        """How many different maps does an agent need? About one training in three gets stuck, so two seeds would not tell."""
         queue.use(a.code)
-        for seed in SEEDS[:2]:
+        for seed in SEEDS:
             for count in (10, 100, 1000):
                 queue.train('all', seed, f'maps{count}-s{seed}', f'--map-count {count}')
 

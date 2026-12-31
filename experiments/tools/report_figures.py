@@ -55,7 +55,7 @@ POLISH = {
     'control: PPO alone': 'kontrola: samo PPO', 'weak target': 'słaby cel', 'imitates itself': 'naśladuje siebie', 'search only plays': 'tylko gra',
     'search only teaches': 'tylko cel', 'only the difference': 'tylko różnica', 'search plays and teaches': 'gra i cel',
     '… only when it is loud': '… tylko głośne rady', '… only when it is quiet': '… tylko ciche rady', '… loud, 5 times as strong': '… głośne, 5 razy silniej',
-    '… 5 times as strong': '… 5 razy silniej', 'as published': 'jak w oryginale', '… with a memory of games': '… z pamięcią gier', 'before': 'na starcie',
+    '… 5 times as strong': '… 5 razy silniej', 'as published': 'jak w oryginale', '… with a memory of games': '… z pamięcią gier', '… and no reward for being unsure': '… bez premii za niepewność', '… and rescaled values': '… i z rozciąganiem wartości', 'before': 'na starcie',
     'moves from which the model was learned': 'kroki, z których uczono model',
     'spare turns of the player in the race to the wand': 'zapas tur gracza w wyścigu do różdżki',
     'Easy–Pro': 'Easy–Pro', 'new kinds of maps': 'nowe rodzaje map', 'whole pool': 'cała pula', 'training maps per level': 'mapy treningowe na poziom',
@@ -384,7 +384,7 @@ def maps(plt, runs):
 
 
 TRIALS = dict(none='control: PPO alone', self='imitates itself', behave='search only plays', weak='weak target', target='search only teaches',
-              both='search plays and teaches', pure='as published', replay='… with a memory of games', advice='only the difference', advice5='… 5 times as strong',
+              both='search plays and teaches', pure='as published', replay='… with a memory of games', certain='… and no reward for being unsure', rescaled='… and rescaled values', advice='only the difference', advice5='… 5 times as strong',
               loud='… only when it is loud', quiet='… only when it is quiet', loud5='… loud, 5 times as strong')
 
 
