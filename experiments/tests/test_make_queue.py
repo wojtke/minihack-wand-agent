@@ -80,7 +80,8 @@ class MakeQueueTests(unittest.TestCase):
 
     def test_a_part_of_the_jobs_can_go_to_another_computer(self):
         jobs = self.make('--groups', 'maps', 'long', '--python', '/other/python')['jobs']
-        self.assertEqual([j['name'] for j in jobs], ['maps10-s1', 'maps100-s1', 'maps1000-s1', 'maps10-s2', 'maps100-s2', 'maps1000-s2', 'long-s1'])
+        self.assertEqual([j['name'] for j in jobs], ['maps10-s1', 'maps100-s1', 'maps1000-s1', 'maps10-s2', 'maps100-s2', 'maps1000-s2',
+                                                   'maps10-s3', 'maps100-s3', 'maps1000-s3', 'long-s1'])
         self.assertTrue(all('/other/python -W ignore -m' in j['command'][-1] and '/Users/' not in j['command'][-1] for j in jobs))
 
     def test_what_an_interrupted_job_left_behind_is_moved_aside(self):
