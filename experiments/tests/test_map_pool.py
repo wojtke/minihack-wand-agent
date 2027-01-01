@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from wand_agent.env import AgentEnv
+from tools import known_maps
 from wand_agent.map_pool import MapPool, archive, compile_levels, install, prepare, prepared
 from wand_agent.maps import map_for
 from wand_agent.native import MAP_LEVEL_NAMES
@@ -81,6 +82,9 @@ class MapPoolTests(unittest.TestCase):
                 plain.close()
             with self.assertRaises(ValueError):
                 MapPool(folder, 'Arena', count=5)
+            # tools/known_maps.py: new dice, but only the first maps.
+            level, result = known_maps.play(('random', folder, 2, 'Arena', range(300_000_000, 300_000_003)))
+            self.assertEqual((level, result['games'], [row['map'] for row in result['episodes']]), ('Arena', 3, [0, 1, 0]))
 
     def test_one_environment_for_all_map_levels(self):
         shared, seeds = AgentEnv('Arena'), (3, 8)

@@ -44,6 +44,7 @@ def made_up_results(runs, games=40, seeds=(1, 2, 3)):
             evaluation(runs / 'pilots-eval' / f'{name}-s{s}-0.json', 0.1 + 0.04 * k)
         for name, chance in dict(maps10=0.2, maps100=0.4, maps1000=0.6, all=0.7).items():
             evaluation(runs / 'generalization' / f'{name}-s{s}' / 'eval.json', chance)
+            evaluation(runs / 'known-maps' / f'{name}-s{s}-on{"1000" if name == "all" else name[4:]}.json', 0.8)
         for kind, _, _ in figures.KINDS:
             folder = runs / 'generalization' / f'{kind}-s{s}'
             folder.mkdir(parents=True, exist_ok=True)

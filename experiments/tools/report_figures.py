@@ -58,8 +58,8 @@ POLISH = {
     '… 5 times as strong': '… 5 razy silniej', 'as published': 'jak w oryginale', '… with a memory of games': '… z pamięcią gier', '… and no reward for being unsure': '… bez premii za niepewność', '… and rescaled values': '… i z rozciąganiem wartości', 'before': 'na starcie',
     'moves from which the model was learned': 'kroki, z których uczono model',
     'spare turns of the player in the race to the wand': 'zapas tur gracza w wyścigu do różdżki',
-    'Easy–Pro': 'Easy–Pro', 'new kinds of maps': 'nowe rodzaje map', 'whole pool': 'cała pula', 'training maps per level': 'mapy treningowe na poziom',
-    'games won on maps never seen': 'wygrane gry na nowych mapach', "the agent's own network": 'sama sieć agenta',
+    'Easy–Pro': 'Easy–Pro', 'new kinds of maps': 'nowe rodzaje map', 'training maps per level': 'mapy treningowe na poziom',
+    'maps from its training': 'mapy z jego treningu', 'maps never seen': 'nowe mapy', 'no limit': 'bez limitu', "the agent's own network": 'sama sieć agenta',
     'copies of the real game': 'kopie prawdziwej gry', 'learned screen model': 'wyuczony model ekranu', '1 step': '1 krok',
     'rollout': 'dalsza gra w modelu', 'search with': 'przeszukiwanie,', 'simulations': 'symulacji',
     'correlation with the true worth of the 11 inputs': 'korelacja z prawdziwą wartością 11 wejść',
@@ -369,18 +369,29 @@ def race(plt, runs):
 
 
 def maps(plt, runs):
-    """How many different maps does an agent need?"""
-    counts = ('10', '100', '1000', 'all')
-    files = lambda x: runs / 'generalization' / (f'maps{x}-s?' if x != 'all' else 'all-s?') / 'eval.json'
-    figure, axis = plt.subplots(figsize=(4.4, 2.6))
-    drawn = [study(axis, counts, files, GROUPS[group], color, label) for group, label, color in
-             (('Easy-Pro', 'Easy–Pro', BLUE), ('new maps', 'new kinds of maps', ORANGE))]
-    axis.set_xticks(range(4), ('10', '100', '1000', say('whole pool')))
+    """How many different maps does an agent need? One pair of points per training: a mean would hide the ones that got stuck."""
+    counts, drawn = (('10', 10), ('100', 100), ('1000', 1000), ('all', 1000)), False   # without a limit: the first 1000 maps of the pool
+    figure, axis = plt.subplots(figsize=(4.8, 2.7))
+    for x, (name, known) in enumerate(counts):
+        kind = name if name == 'all' else f'maps{name}'
+        new = found(runs / 'generalization' / f'{kind}-s?' / 'eval.json')
+        own = found(runs / 'known-maps' / f'{kind}-s?-on{known}.json')
+        for i, seed in enumerate(sorted(set(new) & set(own))):
+            at = x + 0.22 * (i - 1)
+            low, high = (rates({seed: data[seed]}, GROUPS['new maps'])[0] for data in (new, own))
+            axis.plot([at, at], [low, high], color=BASE, linewidth=1.4, zorder=1)
+            for y, color, label in ((high, BLUE, 'maps from its training'), (low, ORANGE, 'maps never seen')):
+                axis.plot(at, y, 'o', color=color, markersize=6, markeredgecolor='white', markeredgewidth=0.8, label=None if drawn else say(label))
+            drawn = True
+    axis.set_xticks(range(len(counts)), [say('no limit') if name == 'all' else name for name, _ in counts])
+    axis.set_xlim(-0.5, len(counts) - 0.5)
+    axis.grid(False, axis='x')
     axis.set_xlabel(say('training maps per level'))
-    axis.set_ylabel(say('games won on maps never seen'))
+    axis.set_ylabel(say('games won'))
     percent(axis)
-    axis.legend(loc='upper left', bbox_to_anchor=(1.01, 1.0))
-    return figure if any(drawn) else None
+    if drawn:
+        axis.legend(loc='lower center', bbox_to_anchor=(0.5, 1.0), ncols=2)
+    return figure if drawn else None
 
 
 TRIALS = dict(none='control: PPO alone', self='imitates itself', behave='search only plays', weak='weak target', target='search only teaches',
